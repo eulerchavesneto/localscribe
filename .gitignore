@@ -7,3 +7,13 @@ venv/
 # Conteúdo do curso (não versionar)
 manifest.json
 transcricoes/
+
+# Telegram: a sessão equivale a uma senha da sua conta; o resto é conteúdo de terceiros
+*.session
+*.session-journal
+telegram_manifest.json
+transcricoes_telegram/
+videos_telegram/
+
+# Logs de execuções longas
+*.log

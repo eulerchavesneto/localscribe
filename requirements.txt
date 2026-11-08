@@ -22,6 +22,12 @@ customtkinter>=6.0.0
 # Transcribing local files works fine without one.
 yt-dlp-ejs>=0.8.0
 
+# Telegram mode: reads groups you belong to with your own account (MTProto).
+# cryptg is optional but makes downloads and uploads noticeably faster; if it fails
+# to install on your platform, Telethon falls back to pure Python and still works.
+telethon>=1.40
+cryptg>=0.5
+
 # GPU acceleration (NVIDIA).
 # CTranslate2 needs cuBLAS 12 and cuDNN 9. These wheels ship the DLLs, so the
 # CUDA Toolkit does NOT have to be installed. On machines without an NVIDIA GPU

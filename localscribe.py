@@ -18,9 +18,19 @@ Highlights
 - Resilient downloader: playlist expansion, automatic retry on intermittent
   HTTP 403s, and error messages a human can act on.
 - FFmpeg is optional — decoding goes through PyAV.
+
+Three modes share the same model, precision and GPU handling:
+
+- Files & URLs: local media files and links supported by yt-dlp.
+- Course: a whole Panda Video course from a manifest.json, one Markdown file
+  per lesson plus one per module (see course_transcribe.py, also a CLI).
+- Telegram: the videos and audios of a group you belong to, keeping the
+  downloaded videos (see telegram_transcribe.py, also a CLI).
 """
 
+import asyncio
 import ctypes
+import datetime
 import gc
 import importlib.util
 import json
@@ -34,6 +44,7 @@ import tempfile
 import threading
 import tkinter as tk
 import traceback
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog
@@ -116,6 +127,7 @@ check_dependencies()
 
 import customtkinter as ctk  # noqa: E402
 import yt_dlp  # noqa: E402
+import course_transcribe as course  # noqa: E402  (course mode; also a command-line tool)
 from faster_whisper import WhisperModel  # noqa: E402
 from tkinterdnd2 import TkinterDnD  # noqa: E402
 
@@ -411,6 +423,12 @@ class FasterWhisperBackend:
         self.unload()  # never hold two models in VRAM at once
         self._model = WhisperModel(model_name, device=device, compute_type=compute_type)
         self._key = key
+
+    @property
+    def model(self) -> "WhisperModel":
+        """The loaded model, for the course and Telegram batches that drive it directly."""
+        assert self._model is not None, "load() must be called first"
+        return self._model
 
     def unload(self) -> None:
         if self._model is not None:
@@ -951,6 +969,79 @@ def ask_yes_no(parent, title: str, message: str, yes: str = "Yes", no: str = "No
                            buttons=(no, yes), destructive=destructive) == yes
 
 
+class FormDialog(ctk.CTkToplevel):
+    """A themed modal dialog with one or more text fields (optionally masked)."""
+
+    _center_on = ModalDialog._center_on
+
+    def __init__(self, parent, title: str, message: str,
+                 fields: Sequence[Tuple[str, bool]], ok: str = "OK"):
+        super().__init__(parent)
+        self.values: Optional[List[str]] = None
+        self._entries: List[ctk.CTkEntry] = []
+
+        self.title(title)
+        self.configure(fg_color=color("bg"))
+        self.resizable(False, False)
+        self.transient(parent)
+
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=24, pady=(22, 10))
+        ctk.CTkLabel(body, text=title, anchor="w", text_color=color("text"),
+                     font=ctk.CTkFont(size=15, weight="bold")).pack(fill="x")
+        ctk.CTkLabel(body, text=message, justify="left", anchor="w", wraplength=440,
+                     text_color=color("text_muted"),
+                     font=ctk.CTkFont(size=12)).pack(fill="x", pady=(10, 8))
+        for label, secret in fields:
+            ctk.CTkLabel(body, text=label, anchor="w", text_color=color("text_muted"),
+                         font=ctk.CTkFont(size=11)).pack(fill="x", pady=(6, 2))
+            entry = ctk.CTkEntry(body, height=34, corner_radius=8, width=440,
+                                 show="•" if secret else "", font=ctk.CTkFont(size=12),
+                                 fg_color=color("surface_alt"), border_color=color("border"),
+                                 text_color=color("text"))
+            entry.pack(fill="x")
+            self._entries.append(entry)
+
+        actions = ctk.CTkFrame(self, fg_color="transparent")
+        actions.pack(fill="x", padx=24, pady=(10, 20))
+        ctk.CTkButton(actions, text=ok, width=104, height=34, corner_radius=8,
+                      fg_color=color("accent"), hover_color=color("accent_hover"),
+                      text_color="#ffffff", font=ctk.CTkFont(size=12, weight="bold"),
+                      command=self._submit).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(actions, text="Cancel", width=104, height=34, corner_radius=8,
+                      fg_color="transparent", hover_color=color("muted_bg"),
+                      text_color=color("text"), border_width=1, border_color=color("border"),
+                      font=ctk.CTkFont(size=12), command=self._cancel).pack(side="right")
+
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _e: self._cancel())
+        self.bind("<Return>", lambda _e: self._submit())
+        self._center_on(parent)
+        self.wait_visibility()
+        self.grab_set()
+        self._entries[0].focus_force()
+
+    def _submit(self) -> None:
+        self.values = [entry.get() for entry in self._entries]
+        self.grab_release()
+        self.destroy()
+
+    def _cancel(self) -> None:
+        self.values = None
+        self.grab_release()
+        self.destroy()
+
+    @classmethod
+    def ask(cls, parent, title: str, message: str, fields: Sequence[Tuple[str, bool]],
+            ok: str = "OK") -> Optional[List[str]]:
+        """The entered values, or None if the user cancelled or left a field empty."""
+        dialog = cls(parent, title, message, fields, ok)
+        parent.wait_window(dialog)
+        if dialog.values is None or not all(v.strip() for v in dialog.values):
+            return None
+        return dialog.values
+
+
 # --- Task list row -----------------------------------------------------------
 
 class TaskRow(ctk.CTkFrame):
@@ -1017,6 +1108,279 @@ class TaskRow(ctk.CTkFrame):
 
 # --- Application -------------------------------------------------------------
 
+# --- Telegram group picker ---------------------------------------------------
+
+GROUPS_CACHE = Path.home() / ".localscribe_telegram_groups.json"
+
+
+def plain_text(text: str) -> str:
+    """Lowercase, accent-insensitive; 'fancy' Unicode lettering folds to plain letters."""
+    folded = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in folded if not unicodedata.combining(c)).casefold()
+
+
+def load_groups_cache() -> List[Dict[str, Any]]:
+    try:
+        data = json.loads(GROUPS_CACHE.read_text(encoding="utf-8"))
+        return [g for g in data if isinstance(g, dict) and "id" in g and "title" in g]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def save_groups_cache(groups: List[Dict[str, Any]]) -> None:
+    clean = [{k: v for k, v in g.items() if not k.startswith("_")} for g in groups]
+    try:
+        GROUPS_CACHE.write_text(json.dumps(clean, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass  # a cache is a nicety
+
+
+class GroupPicker(ctk.CTkToplevel):
+    """A searchable, filterable list of the user's Telegram groups and channels.
+
+    Hundreds of chats do not fit in a dropdown, so this is a window of its own. The list is
+    a plain tk.Listbox on purpose: CTk widgets are too slow to rebuild for every keystroke.
+    """
+
+    COUNT_LIMIT = 80          # most groups counted per click (one request each)
+    TYPES = {"All": None, "Groups": "group", "Channels": "channel"}
+    SORTS = ("Name (A–Z)", "Most videos")
+
+    def __init__(self, parent, groups: List[Dict[str, Any]], on_select: Callable,
+                 on_refresh: Callable, on_count: Callable, on_close: Callable):
+        super().__init__(parent)
+        self.groups = groups
+        self.visible: List[Dict[str, Any]] = []
+        self._on_select, self._on_refresh = on_select, on_refresh
+        self._on_count, self._on_close = on_count, on_close
+
+        self.title("Choose a Telegram group")
+        self.configure(fg_color=color("bg"))
+        self.geometry("880x680")
+        self.minsize(720, 520)
+        self.transient(parent)
+
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=20, pady=(18, 6))
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(3, weight=1)
+
+        head = ctk.CTkFrame(body, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew")
+        ctk.CTkLabel(head, text="Your groups and channels", text_color=color("text"),
+                     font=ctk.CTkFont(size=15, weight="bold")).pack(side="left")
+        self.count_label = ctk.CTkLabel(head, text="", text_color=color("text_muted"),
+                                        font=ctk.CTkFont(size=12, weight="bold"))
+        self.count_label.pack(side="right", padx=(14, 0))
+        self.refresh_button = self._small_button(head, "Refresh", self._on_refresh)
+        self.refresh_button.configure(width=80)
+        self.refresh_button.pack(side="right", padx=(8, 0))
+        self.count_button = self._small_button(head, "Count videos", self._count_visible)
+        self.count_button.configure(width=200)  # longest label: “Narrow to ≤80 to count”
+        self.count_button.pack(side="right")
+
+        self.search_entry = ctk.CTkEntry(
+            body, height=38, corner_radius=8, font=ctk.CTkFont(size=13),
+            placeholder_text="Search by name — several words narrow it down",
+            fg_color=color("surface"), border_color=color("border"), text_color=color("text"))
+        self.search_entry.grid(row=1, column=0, sticky="ew", pady=(10, 8))
+
+        filters = ctk.CTkFrame(body, fg_color="transparent")
+        filters.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        self.type_var = tk.StringVar(value="All")
+        self.sort_var = tk.StringVar(value=self.SORTS[0])
+        self.hide_var = tk.BooleanVar(value=True)
+        self.topics_var = tk.BooleanVar(value=False)
+        for variable, values, width in ((self.type_var, list(self.TYPES), 110),
+                                        (self.sort_var, list(self.SORTS), 150)):
+            ctk.CTkOptionMenu(
+                filters, variable=variable, values=values, width=width, height=30,
+                corner_radius=8, font=ctk.CTkFont(size=12), fg_color=color("surface"),
+                button_color=color("border"), button_hover_color=color("muted_bg"),
+                text_color=color("text"), dropdown_fg_color=color("surface"),
+                dropdown_text_color=color("text"),
+                command=lambda _v: self._apply()).pack(side="left", padx=(0, 10))
+        for text, variable in (("Hide saving-restricted", self.hide_var),
+                               ("Topics only", self.topics_var)):
+            ctk.CTkSwitch(
+                filters, text=text, variable=variable, command=self._apply,
+                font=ctk.CTkFont(size=12), text_color=color("text"),
+                progress_color=color("accent"), button_color="#ffffff",
+                fg_color=color("muted_bg"), switch_width=36, switch_height=18
+            ).pack(side="left", padx=(0, 14))
+
+        frame = ctk.CTkFrame(body, fg_color=color("surface"), corner_radius=8,
+                             border_width=1, border_color=color("border"))
+        frame.grid(row=3, column=0, sticky="nsew")
+        frame.grid_columnconfigure(0, weight=1)
+        frame.grid_rowconfigure(0, weight=1)
+        mode = 1 if ctk.get_appearance_mode().lower() == "dark" else 0
+        self._muted = color("text_muted")[mode]
+        self.listbox = tk.Listbox(
+            frame, activestyle="none", exportselection=False, borderwidth=0,
+            highlightthickness=0, relief="flat", font=ctk.CTkFont(size=13),
+            background=color("surface")[mode], foreground=color("text")[mode],
+            selectbackground=color("accent")[mode], selectforeground="#ffffff")
+        self.listbox.grid(row=0, column=0, sticky="nsew", padx=(8, 0), pady=6)
+        scroll = ctk.CTkScrollbar(frame, command=self.listbox.yview)
+        scroll.grid(row=0, column=1, sticky="ns", padx=(0, 4), pady=6)
+        self.listbox.configure(yscrollcommand=scroll.set)
+
+        self.detail_label = ctk.CTkLabel(
+            body, text="", anchor="w", justify="left", wraplength=800,
+            text_color=color("text_muted"), font=ctk.CTkFont(size=12))
+        self.detail_label.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+
+        actions = ctk.CTkFrame(self, fg_color="transparent")
+        actions.pack(fill="x", padx=20, pady=(6, 18))
+        self.select_button = ctk.CTkButton(
+            actions, text="Select group", width=130, height=36, corner_radius=8,
+            fg_color=color("accent"), hover_color=color("accent_hover"), text_color="#ffffff",
+            font=ctk.CTkFont(size=12, weight="bold"), command=self._choose)
+        self.select_button.pack(side="right")
+        ctk.CTkButton(
+            actions, text="Cancel", width=100, height=36, corner_radius=8,
+            fg_color="transparent", hover_color=color("muted_bg"), text_color=color("text"),
+            border_width=1, border_color=color("border"), font=ctk.CTkFont(size=12),
+            command=self.close).pack(side="right", padx=(0, 8))
+
+        self.search_entry.bind("<KeyRelease>", lambda _e: self._apply())
+        self.search_entry.bind("<Down>", lambda _e: self._focus_list())
+        self.search_entry.bind("<Return>", lambda _e: self._choose())
+        self.listbox.bind("<<ListboxSelect>>", lambda _e: self._show_detail())
+        self.listbox.bind("<Double-Button-1>", lambda _e: self._choose())
+        self.listbox.bind("<Return>", lambda _e: self._choose())
+        self.bind("<Escape>", lambda _e: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        self._center_on(parent)
+        self._apply()
+        self.after(150, self.search_entry.focus_set)
+
+    _center_on = ModalDialog._center_on
+
+    @staticmethod
+    def _small_button(parent, text: str, command: Callable) -> ctk.CTkButton:
+        return ctk.CTkButton(
+            parent, text=text, command=command, height=30, corner_radius=8,
+            fg_color="transparent", border_width=1, border_color=color("border"),
+            text_color=color("text"), hover_color=color("muted_bg"),
+            font=ctk.CTkFont(size=12))
+
+    # -- data ----------------------------------------------------------------
+
+    def set_groups(self, groups: List[Dict[str, Any]]) -> None:
+        self.groups = groups
+        self._apply()
+
+    @staticmethod
+    def _row_text(group: Dict[str, Any]) -> str:
+        parts = ["channel" if group.get("kind") == "channel" else "group"]
+        if group.get("forum"):
+            parts.append("topics")
+        if group.get("protected"):
+            parts.append("saving restricted")
+        videos = group.get("videos")
+        if isinstance(videos, int):
+            parts.append(f"{videos:,} videos")
+        return f"{group['title']}    ·    {' · '.join(parts)}"
+
+    def _filtered(self) -> List[Dict[str, Any]]:
+        tokens = plain_text(self.search_entry.get()).split()
+        kind = self.TYPES[self.type_var.get()]
+        rows = []
+        for group in self.groups:
+            if "_plain" not in group:
+                group["_plain"] = plain_text(group["title"])
+            if tokens and not all(token in group["_plain"] for token in tokens):
+                continue
+            if kind and group.get("kind", "group") != kind:
+                continue
+            if self.hide_var.get() and group.get("protected"):
+                continue
+            if self.topics_var.get() and not group.get("forum"):
+                continue
+            rows.append(group)
+        if self.sort_var.get() == self.SORTS[1]:
+            rows.sort(key=lambda g: (-(g["videos"] if isinstance(g.get("videos"), int) else -1),
+                                     g["_plain"]))
+        else:
+            rows.sort(key=lambda g: g["_plain"])
+        return rows
+
+    def _apply(self) -> None:
+        previous = self.selected()
+        self.visible = self._filtered()
+        self.listbox.delete(0, "end")
+        for index, group in enumerate(self.visible):
+            self.listbox.insert("end", self._row_text(group))
+            if group.get("protected"):
+                self.listbox.itemconfig(index, foreground=self._muted)
+        self.count_label.configure(text=f"{len(self.visible)} of {len(self.groups)}")
+
+        if self.visible:
+            keep = next((i for i, g in enumerate(self.visible)
+                         if previous is not None and g["id"] == previous["id"]), 0)
+            self.listbox.selection_set(keep)
+            self.listbox.see(keep)
+        self.select_button.configure(state="normal" if self.visible else "disabled")
+        self._show_detail()
+        self._update_count_button()
+
+    def _update_count_button(self) -> None:
+        todo = [g for g in self.visible
+                if not isinstance(g.get("videos"), int) and not g.get("protected")]
+        if not self.visible or not todo:
+            self.count_button.configure(
+                text="Videos counted" if self.visible else "Count videos", state="disabled")
+        elif len(todo) > self.COUNT_LIMIT:
+            self.count_button.configure(
+                text=f"Narrow to ≤{self.COUNT_LIMIT} to count", state="disabled")
+        else:
+            self.count_button.configure(text=f"Count videos ({len(todo)})", state="normal")
+
+    def selected(self) -> Optional[Dict[str, Any]]:
+        chosen = self.listbox.curselection()
+        if not chosen or chosen[0] >= len(self.visible):
+            return None
+        return self.visible[chosen[0]]
+
+    def _show_detail(self) -> None:
+        group = self.selected()
+        if group is None:
+            self.detail_label.configure(text="No group matches the search and filters.")
+            return
+        text = f"{group['title']}   (id {group['id']})"
+        if group.get("protected"):
+            text += "\n⚠  Saving is restricted here: nothing can be downloaded or transcribed."
+        elif isinstance(group.get("audios"), int) and group.get("audios"):
+            text += f"\n{group.get('videos', 0):,} videos and {group['audios']:,} audio files."
+        self.detail_label.configure(text=text)
+
+    # -- actions -------------------------------------------------------------
+
+    def _focus_list(self) -> str:
+        self.listbox.focus_set()
+        return "break"
+
+    def _count_visible(self) -> None:
+        todo = [g["id"] for g in self.visible
+                if not isinstance(g.get("videos"), int) and not g.get("protected")]
+        if todo and len(todo) <= self.COUNT_LIMIT:
+            self._on_count(todo)
+
+    def _choose(self) -> None:
+        group = self.selected()
+        if group is None:
+            return
+        self._on_select(group)
+        self.close()
+
+    def close(self) -> None:
+        self._on_close()
+        self.destroy()
+
+
 class DnDCTk(ctk.CTk, TkinterDnD.DnDWrapper):
     """CustomTkinter root with tkinterdnd2 drag-and-drop support bolted on."""
 
@@ -1065,6 +1429,28 @@ class LocalScribeApp:
         self.cancel_event = threading.Event()
         self.ffmpeg_path = Path()
 
+        # Course (Panda Video) and Telegram modes.
+        self.mode = "files"
+        self.mode_frames: Dict[str, ctk.CTkFrame] = {}
+        self.mode_options: Dict[str, Dict[str, Any]] = {}
+        self.mode_controls: List[Any] = []       # widgets locked while a batch runs
+        self.precision_menus: List[ctk.CTkOptionMenu] = []
+        self.estimate_labels: List[ctk.CTkLabel] = []
+        self.batch_stats = {"done": 0, "total": 0}
+        self.course_modules: List[Dict[str, Any]] = []
+        self.course_module_vars: List[tk.BooleanVar] = []
+        self.course_count_labels: List[ctk.CTkLabel] = []
+        self.course_boxes: List[ctk.CTkCheckBox] = []
+        self.course_progress: List[Tuple[int, str, int, int]] = []
+        self.tg_groups_data: List[Dict[str, Any]] = load_groups_cache()
+        self.tg_selected: Dict[str, str] = {"text": self.settings.get("tg_group", ""),
+                                            "id": self.settings.get("tg_group_id", "")}
+        self.group_picker: Optional[GroupPicker] = None
+        self.transcription_cards: Dict[str, ctk.CTkFrame] = {}
+        self.goal_cards: Dict[str, Tuple[ctk.CTkFrame, ctk.CTkLabel, ctk.CTkLabel]] = {}
+        self.tg_manifest: Optional[Dict[str, Any]] = None
+        self.telegram_checked = False
+
         self._setup_ffmpeg_environment()
         self._build_ui()
 
@@ -1096,7 +1482,8 @@ class LocalScribeApp:
                                       before=self.appearance_button)
 
         allowed = CUDA_COMPUTE_TYPES if is_cuda else CPU_COMPUTE_TYPES
-        self.precision_menu.configure(values=[AUTO_PRECISION] + allowed)
+        for menu in self.precision_menus:  # one per mode; they share a variable
+            menu.configure(values=[AUTO_PRECISION] + allowed)
         if self.precision_var.get() not in [AUTO_PRECISION] + allowed:
             self.precision_var.set(AUTO_PRECISION)
 
@@ -1130,6 +1517,7 @@ class LocalScribeApp:
         self._build_results_view()
         self._build_footer()
         self.show_main_view()
+        self._set_mode(self.settings.get("mode", "files"))
 
     def _build_header(self) -> None:
         header = ctk.CTkFrame(self.root, fg_color=color("surface"), corner_radius=0,
@@ -1147,7 +1535,7 @@ class LocalScribeApp:
         ctk.CTkLabel(text_block, text="LocalScribe", anchor="w",
                      text_color=color("text"),
                      font=ctk.CTkFont(size=16, weight="bold")).pack(anchor="w")
-        ctk.CTkLabel(text_block, text="Local speech-to-text — nothing leaves your machine",
+        ctk.CTkLabel(text_block, text="Local speech-to-text — transcription never leaves your machine",
                      anchor="w", text_color=color("text_muted"),
                      font=ctk.CTkFont(size=11)).pack(anchor="w")
 
@@ -1200,12 +1588,25 @@ class LocalScribeApp:
         self.main_view.grid(row=0, column=0, sticky="nsew")
         self.main_view.grid_columnconfigure(0, weight=1)
 
+        self._build_mode_bar(self.main_view).grid(row=0, column=0, sticky="w", pady=(8, 0))
+        container = ctk.CTkFrame(self.main_view, fg_color="transparent")
+        container.grid(row=1, column=0, sticky="ew")
+        container.grid_columnconfigure(0, weight=1)
+        for key, _label in self.MODES:
+            frame = ctk.CTkFrame(container, fg_color="transparent")
+            frame.grid(row=0, column=0, sticky="ew")
+            frame.grid_columnconfigure(0, weight=1)
+            self.mode_frames[key] = frame
+        self.files_frame = self.mode_frames["files"]
+
         self._build_sources_card()
         self._build_settings_card()
         self._build_output_card()
+        self._build_course_frame()
+        self._build_telegram_frame()
 
     def _build_sources_card(self) -> None:
-        card = self._card(self.main_view, "Sources",
+        card = self._card(self.files_frame, "Sources",
                           "drag files anywhere onto this list")
         card.grid(row=0, column=0, sticky="ew", pady=(8, 12))
         card.grid_columnconfigure(0, weight=1)
@@ -1241,7 +1642,7 @@ class LocalScribeApp:
             widget.dnd_bind("<<Drop>>", self._handle_drop)
 
     def _build_settings_card(self) -> None:
-        card = self._card(self.main_view, "Settings")
+        card = self._card(self.files_frame, "Settings")
         card.grid(row=1, column=0, sticky="ew", pady=(0, 12))
 
         grid = ctk.CTkFrame(card, fg_color="transparent")
@@ -1272,11 +1673,13 @@ class LocalScribeApp:
             dropdown_fg_color=color("surface"), dropdown_text_color=color("text"),
             command=lambda _v: self._refresh_estimate())
         self.precision_menu.grid(row=0, column=3, sticky="w", pady=6)
+        self.precision_menus.append(self.precision_menu)
 
         self.estimate_label = ctk.CTkLabel(grid, text="", anchor="w",
                                            text_color=color("text_muted"),
                                            font=ctk.CTkFont(size=11, weight="bold"))
         self.estimate_label.grid(row=0, column=4, sticky="w", padx=(18, 0), pady=6)
+        self.estimate_labels.append(self.estimate_label)
 
         # Row 1 — language and backend
         self._field_label(grid, "Language", 1, 0)
@@ -1342,7 +1745,7 @@ class LocalScribeApp:
             self.format_boxes.append(box)
 
     def _build_output_card(self) -> None:
-        card = self._card(self.main_view, "Output folder",
+        card = self._card(self.files_frame, "Output folder",
                           "required for batches and URLs")
         card.grid(row=2, column=0, sticky="ew", pady=(0, 14))
 
@@ -1718,31 +2121,31 @@ class LocalScribeApp:
             return chosen
         return auto_compute_type(self.model_var.get(), self.device_info)
 
+    def _set_estimate(self, text: str, tone: str) -> None:
+        for label in self.estimate_labels:  # one per mode
+            label.configure(text=text, text_color=color(tone))
+
     def _refresh_estimate(self) -> None:
         if not self.probe_complete:
             return
-        if self.backend_var.get() != FasterWhisperBackend.name:
-            self.estimate_label.configure(text="openai-whisper uses ~2x more memory",
-                                          text_color=color("warning"))
+        # The course and Telegram modes always use faster-whisper, whatever the
+        # backend picked for files, so the legacy warning only applies in that mode.
+        if self.mode == "files" and self.backend_var.get() != FasterWhisperBackend.name:
+            self._set_estimate("openai-whisper uses ~2x more memory", "warning")
             return
         compute = self._effective_compute_type()
         if not self.device_info.is_cuda:
-            self.estimate_label.configure(text=f"CPU · {compute}",
-                                          text_color=color("text_muted"))
+            self._set_estimate(f"CPU · {compute}", "text_muted")
             return
         needed = vram_estimate_mb(self.model_var.get(), compute)
         if not self.device_info.vram_known:
-            self.estimate_label.configure(
-                text=f"~{needed} MiB · free VRAM unknown", text_color=color("warning"))
+            self._set_estimate(f"~{needed} MiB · free VRAM unknown", "warning")
             return
         budget = self.device_info.usable_vram_mb
         if needed > budget:
-            self.estimate_label.configure(
-                text=f"⚠  ~{needed} MiB > {budget} MiB free ({compute})",
-                text_color=color("danger"))
+            self._set_estimate(f"⚠  ~{needed} MiB > {budget} MiB free ({compute})", "danger")
         else:
-            self.estimate_label.configure(
-                text=f"✓  ~{needed} MiB VRAM ({compute})", text_color=color("success"))
+            self._set_estimate(f"✓  ~{needed} MiB VRAM ({compute})", "success")
 
     # -- processing ----------------------------------------------------------
 
@@ -1751,6 +2154,12 @@ class LocalScribeApp:
 
     def _start_processing(self) -> None:
         if self.is_processing or self.is_expanding:
+            return
+        if self.mode == "course":
+            self._start_course()
+            return
+        if self.mode == "telegram":
+            self._start_telegram()
             return
 
         # Only tasks that have not already produced output are re-run. Without
@@ -1795,21 +2204,8 @@ class LocalScribeApp:
                        "decodes through PyAV and needs no FFmpeg.")
             return
 
-        if (self.device_info.is_cuda
-                and self.backend_var.get() == FasterWhisperBackend.name
-                and self.device_info.vram_known):
-            compute = self._effective_compute_type()
-            needed = vram_estimate_mb(self.model_var.get(), compute)
-            budget = self.device_info.usable_vram_mb
-            if needed > budget and not ask_yes_no(
-                self.root, "Not enough VRAM",
-                f"Model '{self.model_var.get()}' at {compute} needs about "
-                f"{needed} MiB, but only ~{budget} MiB are free.\n\n"
-                "Transcription will spill into system memory and become VERY slow.\n\n"
-                "Suggestion: use 'large-v3-turbo' with 'int8_float16' precision.\n\n"
-                "Continue anyway?",
-                yes="Continue", no="Go Back"):
-                return
+        if self.backend_var.get() == FasterWhisperBackend.name and not self._vram_ok():
+            return
 
         self._persist_settings()
         self.is_processing = True
@@ -2019,6 +2415,23 @@ class LocalScribeApp:
             self._add_tasks(payload)
         elif message == "results_ready":
             self._show_results()
+        elif message == "batch_event":
+            self._on_batch_event(*payload)
+        elif message == "batch_summary":
+            self._on_batch_summary(payload)
+        elif message == "async_done":
+            on_done, button, result = payload
+            self._enable_button(button)
+            on_done(result)
+        elif message == "async_error":
+            button, detail = payload
+            self._enable_button(button)
+            self._set_status("Ready")
+            show_error(self.root, "Telegram", detail)
+        elif message == "ask_input":
+            title, prompt, fields, box, done = payload
+            box["value"] = FormDialog.ask(self.root, title, prompt, fields)
+            done.set()
         elif message == "error":
             self._handle_error(payload)
         elif message == "finish":
@@ -2035,7 +2448,8 @@ class LocalScribeApp:
                    self.clear_done_button, self.model_menu, self.precision_menu,
                    self.language_menu, self.backend_menu, self.translate_switch,
                    self.vad_switch, self.browse_button, self.start_button,
-                   *self.format_boxes]
+                   *self.format_boxes, *self.mode_controls, *self.course_boxes,
+                   *self.mode_buttons.values()]
         for widget in widgets:
             try:
                 widget.configure(state=state)
@@ -2135,7 +2549,29 @@ class LocalScribeApp:
             "formats": self._selected_formats(),
             "output_dir": str(self.output_directory) if self.output_directory.is_dir() else "",
             "appearance": ctk.get_appearance_mode().lower(),
+            "mode": self.mode,
+            "course_manifest": str(self.course_manifest_path) if self.course_modules else "",
+            "course_referer": self.course_referer_var.get(),
+            "course_out": self.course_out_var.get(),
+            "tg_group": self.tg_group_var.get(),
+            "tg_group_id": self.tg_selected["id"],
+            "tg_topic": self.tg_topic_var.get(),
+            "tg_since": self.tg_since_var.get(),
+            "tg_until": self.tg_until_var.get(),
+            "tg_documents": self.tg_documents_var.get(),
+            "tg_out": self.tg_out_var.get(),
+            "tg_videos": self.tg_videos_var.get(),
+            "tg_goal": self.tg_goal_var.get(),
         })
+        # Never persist API keys or sessions here: those live in .env / telegram.session.
+        for mode in ("course", "telegram"):
+            options = self.mode_options[mode]
+            self.settings.update({
+                f"{mode}_language": options["language"].get(),
+                f"{mode}_timestamps": options["timestamps"].get(),
+                f"{mode}_prompt": options["prompt"].get("1.0", "end").strip(),
+                f"{mode}_hotwords": options["hotwords"].get().strip(),
+            })
         save_settings(self.settings)
 
     def _on_close(self) -> None:
@@ -2149,6 +2585,1000 @@ class LocalScribeApp:
         self._persist_settings()
         self.backend.unload()
         self.root.destroy()
+
+    # -- extra modes: course (Panda Video) and Telegram ----------------------
+    #
+    # Both reuse the model, precision and device selection of the main settings.
+    # The heavy lifting lives in course_transcribe.py / telegram_transcribe.py,
+    # which are also command-line tools; this section is only the front end.
+
+    MODES = (("files", "Files & URLs"), ("course", "Course"), ("telegram", "Telegram"))
+    MANIFEST_SCRIPT = Path(__file__).resolve().parent / "course_manifest.js"
+    PROJECT_DIR = Path(__file__).resolve().parent
+
+    def _option_menu(self, parent, variable: tk.StringVar, values: List[str],
+                     width: int = 180, command: Optional[Callable] = None) -> ctk.CTkOptionMenu:
+        return ctk.CTkOptionMenu(
+            parent, variable=variable, values=values, width=width, height=32,
+            corner_radius=8, font=ctk.CTkFont(size=12), fg_color=color("surface_alt"),
+            button_color=color("border"), button_hover_color=color("muted_bg"),
+            text_color=color("text"), dropdown_fg_color=color("surface"),
+            dropdown_text_color=color("text"), command=command)
+
+    def _entry(self, parent, variable: Optional[tk.StringVar] = None, width: int = 0,
+               readonly: bool = False) -> ctk.CTkEntry:
+        options: Dict[str, Any] = {"width": width} if width else {}
+        entry = ctk.CTkEntry(parent, textvariable=variable, height=34, corner_radius=8,
+                             font=ctk.CTkFont(size=12), fg_color=color("surface_alt"),
+                             border_color=color("border"), text_color=color("text"),
+                             **options)
+        if readonly:
+            entry.configure(state="readonly", text_color=color("text_muted"))
+        return entry
+
+    def _hint(self, parent, text: str) -> ctk.CTkLabel:
+        return ctk.CTkLabel(parent, text=text, justify="left", anchor="w", wraplength=880,
+                            text_color=color("text_muted"), font=ctk.CTkFont(size=11))
+
+    def _folder_row(self, parent, variable: tk.StringVar, browse: Callable,
+                    open_folder: Callable) -> Tuple[ctk.CTkFrame, List[ctk.CTkButton]]:
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        self._entry(row, variable, readonly=True).pack(side="left", fill="x",
+                                                       expand=True, padx=(0, 10))
+        browse_button = self._button(row, "Browse…", browse)
+        browse_button.pack(side="left")
+        open_button = self._button(row, "Open", open_folder)
+        open_button.pack(side="left", padx=(8, 0))
+        return row, [browse_button, open_button]
+
+    def _build_mode_bar(self, parent) -> ctk.CTkFrame:
+        bar = ctk.CTkFrame(parent, fg_color="transparent")
+        self.mode_buttons: Dict[str, ctk.CTkButton] = {}
+        for key, label in self.MODES:
+            button = self._button(bar, label, lambda k=key: self._set_mode(k))
+            button.configure(width=130)
+            button.pack(side="left", padx=(0, 8))
+            self.mode_buttons[key] = button
+        return bar
+
+    def _set_mode(self, mode: str) -> None:
+        if self.is_processing or mode not in self.mode_frames:
+            return
+        self.mode = mode
+        for key, button in self.mode_buttons.items():
+            selected = key == mode
+            button.configure(
+                fg_color=color("accent") if selected else "transparent",
+                hover_color=color("accent_hover") if selected else color("muted_bg"),
+                text_color="#ffffff" if selected else color("text"),
+                border_width=0 if selected else 1,
+                font=ctk.CTkFont(size=12, weight="bold" if selected else "normal"))
+        for key, frame in self.mode_frames.items():
+            if key == mode:
+                frame.grid()
+            else:
+                frame.grid_remove()
+        self._refresh_estimate()
+        self._sync_start_label()
+        if mode == "telegram" and not self.telegram_checked:
+            self.telegram_checked = True
+            self._refresh_telegram_account()
+
+    def _build_transcription_card(self, parent, mode: str, row: int,
+                                  default_language: str, default_prompt: str,
+                                  default_hotwords: str) -> None:
+        """Model/precision are shared with the main settings; the rest is per mode."""
+        card = self._card(parent, "Transcription",
+                          "the model and precision are shared with the other modes")
+        card.grid(row=row, column=0, sticky="ew", pady=(0, 12))
+        self.transcription_cards[mode] = card
+        grid = ctk.CTkFrame(card, fg_color="transparent")
+        grid.pack(fill="x", padx=16, pady=(10, 14))
+        grid.grid_columnconfigure(1, weight=1)
+        grid.grid_columnconfigure(3, weight=1)
+
+        self._field_label(grid, "Model", 0, 0)
+        model_menu = self._option_menu(grid, self.model_var, list(MODELS),
+                                       command=lambda _v: self._refresh_estimate())
+        model_menu.grid(row=0, column=1, sticky="w", padx=(0, 22), pady=6)
+        self._field_label(grid, "Precision", 0, 2)
+        precision_menu = self._option_menu(grid, self.precision_var,
+                                           [AUTO_PRECISION],
+                                           width=160,
+                                           command=lambda _v: self._refresh_estimate())
+        precision_menu.grid(row=0, column=3, sticky="w", pady=6)
+        estimate = ctk.CTkLabel(grid, text="", anchor="w", text_color=color("text_muted"),
+                                font=ctk.CTkFont(size=11, weight="bold"))
+        estimate.grid(row=0, column=4, sticky="w", padx=(18, 0), pady=6)
+        self.precision_menus.append(precision_menu)
+        self.estimate_labels.append(estimate)
+
+        self._field_label(grid, "Language", 1, 0)
+        language_var = tk.StringVar(value=self.settings.get(f"{mode}_language", default_language))
+        if language_var.get() not in self.LANGUAGES:
+            language_var.set(default_language)
+        language_menu = self._option_menu(grid, language_var, list(self.LANGUAGES))
+        language_menu.grid(row=1, column=1, sticky="w", padx=(0, 22), pady=6)
+        timestamps_var = tk.BooleanVar(value=self.settings.get(f"{mode}_timestamps", True))
+        timestamps_switch = self._switch(grid, "Timestamps [hh:mm:ss]", timestamps_var)
+        timestamps_switch.grid(row=1, column=2, columnspan=3, sticky="w", pady=6)
+
+        self._field_label(grid, "Prompt", 2, 0)
+        prompt_box = ctk.CTkTextbox(
+            grid, height=74, corner_radius=8, wrap="word", font=ctk.CTkFont(size=12),
+            fg_color=color("surface_alt"), text_color=color("text"),
+            border_width=1, border_color=color("border"))
+        prompt_box.grid(row=2, column=1, columnspan=4, sticky="ew", pady=6)
+        prompt_box.insert("1.0", self.settings.get(f"{mode}_prompt", default_prompt))
+
+        self._field_label(grid, "Hotwords", 3, 0)
+        hotwords_var = tk.StringVar(value=self.settings.get(f"{mode}_hotwords", default_hotwords))
+        self._entry(grid, hotwords_var).grid(row=3, column=1, columnspan=4, sticky="ew", pady=6)
+        self._hint(grid, "Prompt: vocabulary and style of the content. Hotwords: terms Whisper "
+                         "should prefer when unsure (use sparingly).").grid(
+            row=4, column=1, columnspan=4, sticky="w")
+
+        self.mode_options[mode] = {
+            "language": language_var, "timestamps": timestamps_var,
+            "prompt": prompt_box, "hotwords": hotwords_var}
+        self.mode_controls += [model_menu, precision_menu, language_menu,
+                               timestamps_switch, prompt_box]
+
+    def _transcription_options(self, mode: str) -> Dict[str, Any]:
+        options = self.mode_options[mode]
+        return {"language": self.LANGUAGES[options["language"].get()],
+                "language_name": options["language"].get(),
+                "timestamps": options["timestamps"].get(),
+                "prompt": options["prompt"].get("1.0", "end").strip(),
+                "hotwords": options["hotwords"].get().strip(),
+                "model_name": self.model_var.get(),
+                "compute": self._effective_compute_type()}
+
+    def _vram_ok(self) -> bool:
+        """Warn before a model that will not fit in VRAM spills into system memory."""
+        if not (self.device_info.is_cuda and self.device_info.vram_known):
+            return True
+        compute = self._effective_compute_type()
+        needed = vram_estimate_mb(self.model_var.get(), compute)
+        budget = self.device_info.usable_vram_mb
+        if needed <= budget:
+            return True
+        return ask_yes_no(
+            self.root, "Not enough VRAM",
+            f"Model '{self.model_var.get()}' at {compute} needs about "
+            f"{needed} MiB, but only ~{budget} MiB are free.\n\n"
+            "Transcription will spill into system memory and become VERY slow.\n\n"
+            "Suggestion: use 'large-v3-turbo' with 'int8_float16' precision.\n\n"
+            "Continue anyway?",
+            yes="Continue", no="Go Back")
+
+    def _pick_folder(self, variable: tk.StringVar, title: str) -> bool:
+        current = variable.get()
+        chosen = filedialog.askdirectory(
+            title=title, initialdir=current if Path(current).is_dir() else str(self.PROJECT_DIR))
+        if not chosen:
+            return False
+        variable.set(chosen)
+        return True
+
+    def _open_folder(self, folder: str) -> None:
+        path = Path(folder)
+        if not path.is_dir():
+            show_info(self.root, "Folder not found", f"'{folder}' does not exist yet.")
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except OSError as exc:
+            show_error(self.root, "Could not open folder", str(exc))
+
+    # -- course (Panda Video) ------------------------------------------------
+
+    def _build_course_frame(self) -> None:
+        frame = self.mode_frames["course"]
+
+        card = self._card(frame, "Course", "lessons hosted on Panda Video, listed in a manifest.json")
+        card.grid(row=0, column=0, sticky="ew", pady=(8, 12))
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(10, 4))
+        self.course_manifest_var = tk.StringVar(value="No manifest selected")
+        self._entry(row, self.course_manifest_var, readonly=True).pack(
+            side="left", fill="x", expand=True, padx=(0, 10))
+        browse = self._button(row, "Browse…", self._browse_course_manifest, primary=True)
+        browse.pack(side="left")
+        script = self._button(row, "Copy manifest script", self._copy_manifest_script)
+        script.pack(side="left", padx=(8, 0))
+
+        self._hint(card, "How to get the manifest:  1) Log in to the course site in your browser "
+                         "and open any lesson.  2) Press F12, open the Console tab, paste the script "
+                         "(button above) and press Enter.  3) Keep the tab open until manifest.json "
+                         "downloads (about one lesson per second), then pick it here.  Only lessons "
+                         "you can already watch are listed; nothing is bypassed."
+                   ).pack(fill="x", padx=16, pady=(2, 6))
+
+        site = ctk.CTkFrame(card, fg_color="transparent")
+        site.pack(fill="x", padx=16, pady=(0, 14))
+        ctk.CTkLabel(site, text="Course site", text_color=color("text_muted"),
+                     font=ctk.CTkFont(size=12)).pack(side="left", padx=(0, 12))
+        self.course_referer_var = tk.StringVar(
+            value=self.settings.get("course_referer", course.REFERER))
+        referer_entry = self._entry(site, self.course_referer_var)
+        referer_entry.pack(side="left", fill="x", expand=True)
+        self.mode_controls += [browse, script, referer_entry]
+
+        modules = self._card(frame, "Modules", "choose what to transcribe")
+        modules.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        toolbar = ctk.CTkFrame(modules, fg_color="transparent")
+        toolbar.pack(fill="x", padx=16, pady=(10, 8))
+        all_button = self._button(toolbar, "All", lambda: self._select_course_modules("all"))
+        none_button = self._button(toolbar, "None", lambda: self._select_course_modules("none"))
+        todo_button = self._button(toolbar, "Unfinished only",
+                                   lambda: self._select_course_modules("todo"))
+        all_button.pack(side="left")
+        none_button.pack(side="left", padx=8)
+        todo_button.pack(side="left")
+        self.course_summary_label = ctk.CTkLabel(
+            toolbar, text="", anchor="e", text_color=color("text_muted"),
+            font=ctk.CTkFont(size=11, weight="bold"))
+        self.course_summary_label.pack(side="right")
+        self.course_module_list = ctk.CTkScrollableFrame(
+            modules, fg_color=color("surface_alt"), corner_radius=8, height=230)
+        self.course_module_list.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        self.course_module_list.grid_columnconfigure(0, weight=1)
+        self.course_empty_label = ctk.CTkLabel(
+            self.course_module_list, text="\nLoad a manifest to see the course modules.\n",
+            text_color=color("text_muted"), font=ctk.CTkFont(size=12))
+        self.course_empty_label.grid(row=0, column=0, pady=20)
+        self.mode_controls += [all_button, none_button, todo_button]
+
+        self._build_transcription_card(
+            frame, "course", row=2, default_language="Portuguese",
+            default_prompt=course.DEFAULT_PROMPT, default_hotwords=course.DEFAULT_HOTWORDS)
+
+        out = self._card(frame, "Output folder",
+                         "one folder per module, one .md per lesson and one .md per module")
+        out.grid(row=3, column=0, sticky="ew", pady=(0, 14))
+        self.course_out_var = tk.StringVar(
+            value=self.settings.get("course_out", str(self.PROJECT_DIR / "transcricoes")))
+        folder_row, buttons = self._folder_row(
+            out, self.course_out_var, self._browse_course_output,
+            lambda: self._open_folder(self.course_out_var.get()))
+        folder_row.pack(fill="x", padx=16, pady=(10, 14))
+        self.mode_controls += buttons[:1]
+
+        saved = Path(self.settings.get("course_manifest", ""))
+        if saved.is_file():
+            self._load_course_manifest(saved, quiet=True)
+
+    def _course_out(self) -> Path:
+        return Path(self.course_out_var.get())
+
+    def _browse_course_manifest(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="Select the course manifest.json",
+            filetypes=[("Manifest", "*.json"), ("All files", "*.*")],
+            initialdir=str(self.PROJECT_DIR))
+        if chosen:
+            self._load_course_manifest(Path(chosen))
+
+    def _browse_course_output(self) -> None:
+        if self._pick_folder(self.course_out_var, "Folder for the course transcripts"):
+            self._refresh_course_counts()
+
+    def _copy_manifest_script(self) -> None:
+        try:
+            script = self.MANIFEST_SCRIPT.read_text(encoding="utf-8")
+        except OSError:
+            show_error(self.root, "Script not found",
+                       f"Could not read {self.MANIFEST_SCRIPT.name} next to the app.")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(script)
+        self._set_status("Manifest script copied — paste it into the course site's console "
+                         "(F12 → Console) and press Enter.")
+
+    def _load_course_manifest(self, path: Path, quiet: bool = False) -> bool:
+        try:
+            modules = course.load_manifest(path)
+            if not isinstance(modules, list) or not modules:
+                raise ValueError("the file has no modules")
+            for module in modules:
+                module["module"], module["lessons"]  # noqa: B018 — validates the shape
+                for lesson in module["lessons"]:
+                    lesson["title"]  # noqa: B018
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if not quiet:
+                show_error(self.root, "Invalid manifest",
+                           f"'{path.name}' is not a valid course manifest ({exc}).\n\n"
+                           "Build it with the manifest script: see the steps on this page.")
+            return False
+        self.course_modules = modules
+        self.course_manifest_path = path
+        self.course_manifest_var.set(str(path))
+        self._render_course_modules()
+        return True
+
+    def _render_course_modules(self) -> None:
+        for child in self.course_module_list.winfo_children():
+            child.destroy()
+        self.course_module_vars = []
+        self.course_count_labels = []
+        self.course_boxes = []
+        rows = course.module_summary(self.course_modules, self._course_out())
+        for index, (number, name, with_video, done) in enumerate(rows):
+            var = tk.BooleanVar(value=True)
+            var.trace_add("write", lambda *_a: self._update_course_summary())
+            box = ctk.CTkCheckBox(
+                self.course_module_list, text=f"{number:02d}   {name}", variable=var,
+                checkbox_width=18, checkbox_height=18, corner_radius=5, border_width=2,
+                font=ctk.CTkFont(size=12), text_color=color("text"),
+                fg_color=color("accent"), hover_color=color("accent_hover"),
+                border_color=color("border"))
+            box.grid(row=index, column=0, sticky="w", padx=8, pady=3)
+            count = ctk.CTkLabel(self.course_module_list, text="", anchor="e",
+                                 text_color=color("text_muted"), font=ctk.CTkFont(size=11))
+            count.grid(row=index, column=1, sticky="e", padx=(12, 10))
+            self.course_module_vars.append(var)
+            self.course_count_labels.append(count)
+            self.course_boxes.append(box)
+        self._refresh_course_counts()
+
+    def _refresh_course_counts(self) -> None:
+        if not self.course_modules:
+            return
+        self.course_progress = course.module_summary(self.course_modules, self._course_out())
+        for label, (_n, _name, with_video, done) in zip(self.course_count_labels,
+                                                        self.course_progress):
+            finished = with_video > 0 and done >= with_video
+            label.configure(text=f"{done}/{with_video} done",
+                            text_color=color("success" if finished else "text_muted"))
+        self._update_course_summary()
+
+    def _update_course_summary(self) -> None:
+        if not self.course_modules or not self.course_progress:
+            self.course_summary_label.configure(text="")
+            return
+        chosen = [row for row, var in zip(self.course_progress, self.course_module_vars)
+                  if var.get()]
+        todo = sum(with_video - done for _n, _name, with_video, done in chosen)
+        self.course_summary_label.configure(
+            text=f"{len(chosen)} of {len(self.course_progress)} modules · {todo} lessons to do")
+
+    def _select_course_modules(self, how: str) -> None:
+        for var, (_n, _name, with_video, done) in zip(self.course_module_vars,
+                                                      self.course_progress):
+            var.set({"all": True, "none": False,
+                     "todo": done < with_video}[how])
+
+    def _start_course(self) -> None:
+        if not self.course_modules:
+            show_warning(self.root, "No manifest",
+                         "Choose the course's manifest.json first. The page explains how "
+                         "to build it.")
+            return
+        selected = [number for number, var in enumerate(self.course_module_vars, 1) if var.get()]
+        if not selected:
+            show_warning(self.root, "No module selected", "Tick at least one module.")
+            return
+        out = self._course_out()
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            show_error(self.root, "Output folder", f"Cannot use '{out}': {exc}")
+            return
+        referer = self.course_referer_var.get().strip()
+        if not referer.startswith("http"):
+            show_error(self.root, "Course site",
+                       "The course site must be a full address, e.g. https://academy.example.com/")
+            return
+        if not self._vram_ok():
+            return
+        params = {**self._transcription_options("course"), "modules": self.course_modules,
+                  "out": out, "referer": referer,
+                  "wanted": None if len(selected) == len(self.course_module_vars) else set(selected)}
+        self._persist_settings()
+        self._begin_batch(lambda: self._course_worker(params))
+
+    def _course_worker(self, p: Dict[str, Any]) -> None:
+        try:
+            summary = course.run_course(
+                p["modules"], p["out"], lambda: self._load_batch_model(p), wanted=p["wanted"],
+                language=p["language"], prompt=p["prompt"], hotwords=p["hotwords"],
+                timestamps=p["timestamps"], referer=p["referer"],
+                cancel=self.cancel_event, emit=self._batch_emit)
+            self.event_queue.put(("batch_summary", ("course", summary)))
+        except Exception as exc:
+            traceback.print_exc()
+            self.event_queue.put(("error", f"Course transcription failed: {exc}"))
+        finally:
+            self.event_queue.put(("finish", None))
+
+    # -- Telegram ------------------------------------------------------------
+
+    def _build_telegram_frame(self) -> None:
+        frame = self.mode_frames["telegram"]
+
+        account = self._card(frame, "Account", "your own account; only groups you already belong to")
+        account.grid(row=0, column=0, sticky="ew", pady=(8, 12))
+        row = ctk.CTkFrame(account, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(10, 4))
+        self.tg_status_label = ctk.CTkLabel(
+            row, text="Not checked yet", anchor="w", text_color=color("text_muted"),
+            font=ctk.CTkFont(size=12, weight="bold"))
+        self.tg_status_label.pack(side="left", fill="x", expand=True)
+        self.tg_keys_button = self._button(row, "API keys…", self._telegram_api_keys)
+        self.tg_keys_button.pack(side="right")
+        self.tg_login_button = self._button(row, "Log in…", self._telegram_login, primary=True)
+        self.tg_login_button.pack(side="right", padx=8)
+        self._hint(account, "You need an api_id and api_hash from my.telegram.org (API development "
+                            "tools). Telegram sends the login code to your own app; type it here, "
+                            "nothing is stored except the session file telegram.session, which "
+                            "works like a password — keep it private. Media saved with "
+                            "“restrict saving content” is skipped, never bypassed."
+                   ).pack(fill="x", padx=16, pady=(2, 14))
+
+        group = self._card(frame, "Group", "scan lists the videos and audios without downloading")
+        group.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        pick = ctk.CTkFrame(group, fg_color="transparent")
+        pick.pack(fill="x", padx=16, pady=(10, 4))
+        self.tg_group_var = tk.StringVar(value=self.settings.get("tg_group", ""))
+        self.tg_group_entry = self._entry(pick, self.tg_group_var)
+        self.tg_group_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.tg_browse_button = self._button(pick, "Browse groups…", self._open_group_picker,
+                                             primary=True)
+        self.tg_browse_button.pack(side="left")
+        self._hint(group, "Press “Browse groups…” to search and filter your chats, or type a name, "
+                          "an id, @username or a link (a web.telegram.org address also works)."
+                   ).pack(fill="x", padx=16, pady=(0, 6))
+
+        filters = ctk.CTkFrame(group, fg_color="transparent")
+        filters.pack(fill="x", padx=16, pady=(0, 6))
+        self.tg_topic_var = tk.StringVar(value=self.settings.get("tg_topic", ""))
+        self.tg_since_var = tk.StringVar(value=self.settings.get("tg_since", ""))
+        self.tg_until_var = tk.StringVar(value=self.settings.get("tg_until", ""))
+        for text, var, width in (("Topic id", self.tg_topic_var, 90),
+                                 ("From (YYYY-MM-DD)", self.tg_since_var, 130),
+                                 ("Until", self.tg_until_var, 130)):
+            ctk.CTkLabel(filters, text=text, text_color=color("text_muted"),
+                         font=ctk.CTkFont(size=12)).pack(side="left", padx=(0, 8))
+            self._entry(filters, var, width=width).pack(side="left", padx=(0, 18))
+        self.tg_documents_var = tk.BooleanVar(value=self.settings.get("tg_documents", False))
+        self.tg_documents_switch = self._switch(
+            filters, "Include media sent as files (slower)", self.tg_documents_var)
+        self.tg_documents_switch.pack(side="left")
+
+        scan = ctk.CTkFrame(group, fg_color="transparent")
+        scan.pack(fill="x", padx=16, pady=(4, 14))
+        self.tg_scan_button = self._button(scan, "Scan group", self._telegram_scan, primary=True)
+        self.tg_scan_button.pack(side="left")
+        self.tg_scan_label = ctk.CTkLabel(
+            scan, text="Scan first: it counts the videos, hours and disk space.", anchor="w",
+            text_color=color("text_muted"), font=ctk.CTkFont(size=12))
+        self.tg_scan_label.pack(side="left", padx=14)
+
+        self._build_goal_card(frame, row=2)
+        self._build_transcription_card(
+            frame, "telegram", row=3, default_language="Portuguese",
+            default_prompt="", default_hotwords="")
+
+        folders = self._card(frame, "Folders", "where the results go")
+        folders.grid(row=4, column=0, sticky="ew", pady=(0, 14))
+        inner = ctk.CTkFrame(folders, fg_color="transparent")
+        inner.pack(fill="x", padx=16, pady=(10, 14))
+        inner.grid_columnconfigure(1, weight=1)
+        self.tg_out_var = tk.StringVar(
+            value=self.settings.get("tg_out", str(self.PROJECT_DIR / "transcricoes_telegram")))
+        self.tg_videos_var = tk.StringVar(
+            value=self.settings.get("tg_videos", str(self.PROJECT_DIR / "videos_telegram")))
+        self.tg_out_label = ctk.CTkLabel(inner, text="Transcripts", anchor="w",
+                                         text_color=color("text_muted"), font=ctk.CTkFont(size=12))
+        self.tg_out_label.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=6)
+        self.tg_out_row, out_buttons = self._folder_row(
+            inner, self.tg_out_var,
+            lambda: self._pick_folder(self.tg_out_var, "Folder for the Telegram transcripts"),
+            lambda: self._open_folder(self.tg_out_var.get()))
+        self.tg_out_row.grid(row=0, column=1, sticky="ew", pady=6)
+        self.tg_videos_label = ctk.CTkLabel(inner, text="Videos", anchor="w",
+                                            text_color=color("text_muted"), font=ctk.CTkFont(size=12))
+        self.tg_videos_label.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=6)
+        self.tg_videos_row, video_buttons = self._folder_row(
+            inner, self.tg_videos_var,
+            lambda: self._pick_folder(self.tg_videos_var, "Folder where the videos are kept"),
+            lambda: self._open_folder(self.tg_videos_var.get()))
+        self.tg_videos_row.grid(row=1, column=1, sticky="ew", pady=6)
+        self.tg_folders_hint = self._hint(inner, "")
+        self.tg_folders_hint.grid(row=2, column=1, sticky="w")
+
+        self.mode_controls += [self.tg_keys_button, self.tg_login_button, self.tg_group_entry,
+                               self.tg_browse_button, self.tg_documents_switch,
+                               self.tg_scan_button, out_buttons[0], video_buttons[0]]
+        self._update_goal_ui()
+
+    GOALS = (
+        ("transcribe", "Transcription only",
+         "Each video is downloaded, transcribed and deleted. You keep only the text."),
+        ("download", "Videos only",
+         "Downloads and keeps the videos. No transcription: no model, no GPU needed."),
+        ("both", "Videos + transcription",
+         "Keeps the videos and also writes the text."),
+    )
+    GOAL_HINTS = {
+        "transcribe": "Videos are fetched one at a time into a temporary folder and deleted right "
+                      "after being transcribed. Already transcribed items are skipped on a re-run.",
+        "download": "Videos are saved as they are. Files already downloaded are skipped, so a "
+                    "stopped run can resume.",
+        "both": "Videos can be large: pick a drive with enough free space. Already done items "
+                "are skipped, so a stopped run can resume.",
+    }
+
+    def _build_goal_card(self, parent, row: int) -> None:
+        """The main choice of Telegram mode, so it sits in plain sight rather than in a switch."""
+        card = self._card(parent, "What do you want?", "pick one; the options below adapt to it")
+        card.grid(row=row, column=0, sticky="ew", pady=(0, 12))
+        options = ctk.CTkFrame(card, fg_color="transparent")
+        options.pack(fill="x", padx=16, pady=(10, 14))
+        for column in range(len(self.GOALS)):
+            options.grid_columnconfigure(column, weight=1, uniform="goal")
+
+        saved = self.settings.get("tg_goal")
+        if saved not in {key for key, _t, _d in self.GOALS}:  # older versions had a switch
+            saved = "both" if self.settings.get("tg_keep", True) else "transcribe"
+        self.tg_goal_var = tk.StringVar(value=saved)
+
+        for column, (key, title, text) in enumerate(self.GOALS):
+            box = ctk.CTkFrame(options, corner_radius=10, border_width=2, cursor="hand2",
+                               fg_color=color("surface_alt"), border_color=color("border"))
+            box.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 10, 0))
+            heading = ctk.CTkLabel(box, text=title, anchor="w", text_color=color("text"),
+                                   font=ctk.CTkFont(size=14, weight="bold"))
+            heading.pack(fill="x", padx=14, pady=(12, 2))
+            body = ctk.CTkLabel(box, text=text, anchor="w", justify="left", wraplength=250,
+                                text_color=color("text_muted"), font=ctk.CTkFont(size=12))
+            body.pack(fill="x", padx=14, pady=(0, 12))
+            for widget in (box, heading, body):
+                widget.bind("<Button-1>", lambda _e, k=key: self._set_goal(k))
+            self.goal_cards[key] = (box, heading, body)
+
+    def _set_goal(self, goal: str) -> None:
+        if self.is_processing or goal == self.tg_goal_var.get():
+            return
+        self.tg_goal_var.set(goal)
+        self._update_goal_ui()
+
+    def _update_goal_ui(self) -> None:
+        """Highlight the chosen goal and show only the options that matter for it."""
+        goal = self.tg_goal_var.get()
+        for key, (box, heading, _body) in self.goal_cards.items():
+            selected = key == goal
+            box.configure(fg_color=color("info_bg") if selected else color("surface_alt"),
+                          border_color=color("accent") if selected else color("border"))
+            heading.configure(text_color=color("accent") if selected else color("text"))
+
+        # Nothing to configure for transcription when only downloading, and nothing to say
+        # about a videos folder when the videos are deleted straight away.
+        card = self.transcription_cards.get("telegram")
+        if card is not None:
+            card.grid() if goal != "download" else card.grid_remove()
+        for widget, shown in ((self.tg_out_label, goal != "download"),
+                              (self.tg_out_row, goal != "download"),
+                              (self.tg_videos_label, goal != "transcribe"),
+                              (self.tg_videos_row, goal != "transcribe")):
+            widget.grid() if shown else widget.grid_remove()
+        self.tg_folders_hint.configure(text=self.GOAL_HINTS[goal])
+        self._sync_start_label()
+
+    def _sync_start_label(self) -> None:
+        """The footer button says what it will do."""
+        button = getattr(self, "start_button", None)  # the footer is built after this frame
+        if button is not None:
+            downloading = self.mode == "telegram" and self.tg_goal_var.get() == "download"
+            button.configure(text="Download" if downloading else "Transcribe")
+
+    def _import_telegram(self):
+        try:
+            import telegram_transcribe as tg
+        except ImportError as exc:
+            show_error(self.root, "Telegram support missing",
+                       "The 'telethon' package is not installed.\n\nInstall it with:\n\n"
+                       f"    {Path(sys.executable).name} -m pip install -r requirements.txt\n\n"
+                       f"({exc})")
+            return None
+        return tg
+
+    def _run_async(self, label: str, factory: Callable, on_done: Callable,
+                   button: Optional[ctk.CTkButton] = None) -> None:
+        """Run an asyncio coroutine on a worker thread; results come back via the queue."""
+        if button is not None:
+            button.configure(state="disabled")
+        self._set_status(label)
+
+        def target() -> None:
+            try:
+                result = asyncio.run(factory())
+                self.event_queue.put(("async_done", (on_done, button, result)))
+            except Exception as exc:
+                if exc.__class__.__name__ != "TelegramError":
+                    traceback.print_exc()
+                self.event_queue.put(("async_error", (button, str(exc) or exc.__class__.__name__)))
+
+        threading.Thread(target=target, daemon=True).start()
+
+    @staticmethod
+    def _enable_button(button: Optional[ctk.CTkButton]) -> None:
+        if button is None:
+            return
+        try:
+            button.configure(state="normal")
+        except tk.TclError:
+            pass  # the window that owned it (e.g. the group picker) was closed meanwhile
+
+    def _set_account_status(self, text: str, tone: str) -> None:
+        self.tg_status_label.configure(text=text, text_color=color(tone))
+
+    def _refresh_telegram_account(self) -> None:
+        tg = self._import_telegram()
+        if tg is None:
+            self._set_account_status("Telegram support is not installed", "danger")
+            return
+        if not tg.has_credentials():
+            self._set_account_status("API keys missing — click “API keys…”", "warning")
+            return
+        self._run_async("Checking the Telegram login…",
+                        lambda: tg.account_label(tg.DEFAULT_SESSION), self._on_telegram_account)
+
+    def _on_telegram_account(self, label: Optional[str]) -> None:
+        if label:
+            self._set_account_status(f"Logged in as {label}", "success")
+        else:
+            self._set_account_status("Not logged in — click “Log in…”", "warning")
+        self._set_status("Ready")
+
+    def _telegram_api_keys(self) -> bool:
+        tg = self._import_telegram()
+        if tg is None:
+            return False
+        values = FormDialog.ask(
+            self.root, "Telegram API keys",
+            "Create them at my.telegram.org → “API development tools”. They identify this app "
+            "to Telegram; they are not your password. They are saved to the .env file next to "
+            "the app, which git ignores.",
+            [("api_id (a number)", False), ("api_hash", True)], ok="Save")
+        if not values:
+            return False
+        try:
+            tg.save_credentials(values[0], values[1])
+        except tg.TelegramError as exc:
+            show_error(self.root, "API keys", str(exc))
+            return False
+        self._refresh_telegram_account()
+        return True
+
+    def _telegram_login(self) -> None:
+        tg = self._import_telegram()
+        if tg is None:
+            return
+        if not tg.has_credentials() and not self._telegram_api_keys():
+            return
+        self._run_async("Logging in to Telegram…",
+                        lambda: tg.login(tg.DEFAULT_SESSION, self._ask_from_thread(tg)),
+                        self._on_telegram_logged_in, button=self.tg_login_button)
+
+    def _ask_from_thread(self, tg) -> Callable[[str], str]:
+        """Prompt callback for the login worker: asks the main thread, waits for the answer."""
+        prompts = {
+            "phone": ("Telegram login", "Phone number of your Telegram account, with country code "
+                      "(for example +5511999999999).", [("Phone", False)]),
+            "code": ("Telegram login", "Telegram sent a login code to your Telegram app (or by "
+                     "SMS). Enter it here.", [("Code", False)]),
+            "password": ("Two-step verification", "Enter your Telegram two-step verification "
+                         "password.", [("Password", True)]),
+        }
+
+        def ask(field: str) -> str:
+            title, message, fields = prompts[field]
+            box: Dict[str, Any] = {"value": None}
+            done = threading.Event()
+            self.event_queue.put(("ask_input", (title, message, fields, box, done)))
+            done.wait()
+            if not box["value"]:
+                raise tg.TelegramError("Login cancelled.")
+            return box["value"][0].strip()
+
+        return ask
+
+    def _on_telegram_logged_in(self, name: str) -> None:
+        self._set_account_status(f"Logged in as {name}", "success")
+        self._set_status("Telegram login complete.")
+
+    def _open_group_picker(self) -> None:
+        if self.group_picker is not None and self.group_picker.winfo_exists():
+            self.group_picker.lift()
+            self.group_picker.focus_force()
+            return
+        if self._import_telegram() is None:
+            return
+        self.group_picker = GroupPicker(
+            self.root, self.tg_groups_data, on_select=self._on_group_picked,
+            on_refresh=self._telegram_refresh_groups, on_count=self._telegram_count_videos,
+            on_close=lambda: setattr(self, "group_picker", None))
+        if not self.tg_groups_data:  # first time: nothing cached yet
+            self._telegram_refresh_groups()
+
+    def _on_group_picked(self, group: Dict[str, Any]) -> None:
+        self.tg_group_var.set(group["title"])
+        self.tg_selected = {"text": group["title"], "id": str(group["id"])}
+        self.tg_manifest = None
+        self.tg_scan_label.configure(text="Scan first: it counts the videos, hours and disk space.",
+                                     text_color=color("text_muted"))
+        self._set_status(f"Group selected: {group['title']}")
+
+    def _telegram_refresh_groups(self) -> None:
+        tg = self._import_telegram()
+        if tg is None:
+            return
+
+        async def go():
+            client = await tg.connect(tg.DEFAULT_SESSION)
+            try:
+                return await tg.list_groups(client)
+            finally:
+                await client.disconnect()
+
+        picker = self.group_picker
+        self._run_async("Loading your groups…", go, self._on_telegram_groups,
+                        button=picker.refresh_button if picker else None)
+
+    def _on_telegram_groups(self, groups: List[Dict[str, Any]]) -> None:
+        known = {g["id"]: g for g in self.tg_groups_data}
+        for group in groups:  # keep the video counts already gathered
+            old = known.get(group["id"], {})
+            for key in ("videos", "audios"):
+                if key in old:
+                    group[key] = old[key]
+        self.tg_groups_data = groups
+        save_groups_cache(groups)
+        if self.group_picker is not None and self.group_picker.winfo_exists():
+            self.group_picker.set_groups(groups)
+        self._set_status(f"{len(groups)} groups and channels loaded.")
+
+    def _telegram_count_videos(self, group_ids: List[int]) -> None:
+        tg = self._import_telegram()
+        if tg is None:
+            return
+
+        async def go():
+            client = await tg.connect(tg.DEFAULT_SESSION)
+            try:
+                return await tg.count_media(
+                    client, group_ids,
+                    emit=lambda _kind, **d: self.event_queue.put(
+                        ("status", f"Counting videos… {d['done']}/{d['total']}")))
+            finally:
+                await client.disconnect()
+
+        picker = self.group_picker
+        self._run_async(f"Counting videos in {len(group_ids)} groups…", go,
+                        self._on_telegram_counts,
+                        button=picker.count_button if picker else None)
+
+    def _on_telegram_counts(self, counts: Dict[int, Optional[Dict[str, int]]]) -> None:
+        by_id = {g["id"]: g for g in self.tg_groups_data}
+        for group_id, result in counts.items():
+            if result is not None and group_id in by_id:
+                by_id[group_id].update(result)
+        save_groups_cache(self.tg_groups_data)
+        if self.group_picker is not None and self.group_picker.winfo_exists():
+            self.group_picker.set_groups(self.tg_groups_data)
+        unreadable = sum(1 for r in counts.values() if r is None)
+        self._set_status(f"Counted {len(counts) - unreadable} groups"
+                         + (f" ({unreadable} could not be read)." if unreadable else "."))
+
+    def _telegram_scan(self) -> None:
+        tg = self._import_telegram()
+        if tg is None:
+            return
+        typed = self.tg_group_var.get().strip()
+        if not typed:
+            show_warning(self.root, "No group", "Pick or type a group first.")
+            return
+        # A group picked from the list is looked up by id; anything typed goes as typed.
+        group_text = (self.tg_selected["id"]
+                      if self.tg_selected["id"] and typed == self.tg_selected["text"] else typed)
+        topic_text = self.tg_topic_var.get().strip()
+        try:
+            topic = int(topic_text) if topic_text else None
+            since = self.tg_since_var.get().strip() or None
+            until = self.tg_until_var.get().strip() or None
+            for value in (since, until):
+                if value:
+                    datetime.date.fromisoformat(value)
+        except ValueError:
+            show_error(self.root, "Invalid filter",
+                       "The topic id must be a number and dates must look like 2026-03-31.")
+            return
+        out = Path(self.tg_out_var.get())
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            show_error(self.root, "Transcripts folder", f"Cannot use '{out}': {exc}")
+            return
+        manifest_path = out / "telegram_manifest.json"
+        include_documents = self.tg_documents_var.get()
+
+        async def go():
+            client = await tg.connect(tg.DEFAULT_SESSION)
+            try:
+                return await tg.scan_group(
+                    client, group_text, topic=topic, since=since, until=until,
+                    include_documents=include_documents, out=manifest_path,
+                    emit=lambda _kind, **d: self.event_queue.put(("status", d.get("text", ""))))
+            finally:
+                await client.disconnect()
+
+        self.tg_manifest = None
+        self._run_async("Scanning the group…", go, self._on_telegram_scanned,
+                        button=self.tg_scan_button)
+
+    def _on_telegram_scanned(self, manifest: Dict[str, Any]) -> None:
+        tg = self._import_telegram()
+        self.tg_manifest = manifest
+        stats = tg.manifest_stats(manifest)
+        if not stats["items"]:
+            self.tg_scan_label.configure(text="No videos or audios found with these filters.",
+                                         text_color=color("warning"))
+        elif not stats["usable"]:
+            self.tg_scan_label.configure(
+                text=(f"⚠  {stats['items']} videos found (~{stats['hours_all']:.1f} h), but the group "
+                      "restricts saving on all of them — none can be downloaded."),
+                text_color=color("danger"))
+        else:
+            text = (f"{stats['videos']} videos · {stats['audios']} audios · "
+                    f"~{stats['hours']:.1f} h · ~{stats['gigabytes']:.1f} GB on disk")
+            if stats["protected"]:
+                text += f" · {stats['protected']} with saving restricted (skipped)"
+            self.tg_scan_label.configure(text=text, text_color=color("success"))
+        self._set_status(f"Scan of '{manifest['group']['title']}' complete.")
+
+    def _start_telegram(self) -> None:
+        tg = self._import_telegram()
+        if tg is None:
+            return
+        manifest = self.tg_manifest
+        if not manifest or not manifest["items"]:
+            show_warning(self.root, "Scan first",
+                         "Pick a group and press “Scan group”. It lists what will be "
+                         "downloaded, with hours and disk space, before anything is fetched.")
+            return
+        out, videos = Path(self.tg_out_var.get()), Path(self.tg_videos_var.get())
+        goal = self.tg_goal_var.get()
+        keep, transcribe = goal != "transcribe", goal != "download"
+        try:
+            if transcribe:
+                out.mkdir(parents=True, exist_ok=True)
+            if keep:
+                videos.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            show_error(self.root, "Folders", f"Cannot use the selected folders: {exc}")
+            return
+        stats = tg.manifest_stats(manifest)
+        if not stats["usable"]:
+            show_warning(self.root, "Nothing to download",
+                         f"All {stats['items']} items in this scan are in a chat or message with "
+                         "“restrict saving content”. LocalScribe skips those and never bypasses "
+                         "the restriction.\n\nAsk a group admin to lift it, or pick another group.")
+            return
+        if keep:
+            free_gb = shutil.disk_usage(videos).free / 1024 ** 3
+            if stats["gigabytes"] + 2 > free_gb and not ask_yes_no(
+                self.root, "Low disk space",
+                f"The videos need about {stats['gigabytes']:.1f} GB, but only {free_gb:.1f} GB "
+                f"are free on that drive.\n\nItems that do not fit are reported as failed "
+                "and the rest continue. Continue anyway?", yes="Continue", no="Go Back"):
+                return
+        if transcribe and not self._vram_ok():
+            return  # downloading only never touches the model
+        params = {**self._transcription_options("telegram"), "manifest": manifest,
+                  "out": out, "videos": videos, "keep": keep, "transcribe": transcribe}
+        self._persist_settings()
+        self._begin_batch(lambda: self._telegram_worker(tg, params))
+
+    def _telegram_worker(self, tg, p: Dict[str, Any]) -> None:
+        async def go():
+            client = await tg.connect(tg.DEFAULT_SESSION)
+            try:
+                return await tg.run_manifest(
+                    client, p["manifest"], lambda: self._load_batch_model(p), out=p["out"],
+                    videos_dir=p["videos"], keep_videos=p["keep"], transcribe=p["transcribe"],
+                    language=p["language"],
+                    prompt=p["prompt"] or None, hotwords=p["hotwords"] or None,
+                    timestamps=p["timestamps"], cancel=self.cancel_event, emit=self._batch_emit)
+            finally:
+                await client.disconnect()
+
+        try:
+            summary = asyncio.run(go())
+            self.event_queue.put(("batch_summary", ("telegram", summary)))
+        except Exception as exc:
+            if exc.__class__.__name__ != "TelegramError":
+                traceback.print_exc()
+            self.event_queue.put(("error", f"Telegram run failed: {exc}"))
+        finally:
+            self.event_queue.put(("finish", None))
+
+    # -- shared by the course and Telegram batches ---------------------------
+
+    def _begin_batch(self, target: Callable[[], None]) -> None:
+        self.is_processing = True
+        self.cancel_event.clear()
+        self.batch_stats = {"done": 0, "total": 0}
+        self._set_controls_enabled(False)
+        self.cancel_button.configure(state="normal")
+        self.total_bar.set(0)
+        self.task_bar.set(0)
+        threading.Thread(target=target, daemon=True).start()
+
+    def _load_batch_model(self, p: Dict[str, Any]) -> Any:
+        """Runs on the worker thread, only if there is something to transcribe."""
+        if self.backend.name != FasterWhisperBackend.name:
+            self.backend.unload()
+            self.backend = FasterWhisperBackend()
+        self.event_queue.put(("status", f"Loading model '{p['model_name']}' "
+                                        f"({self.device_info.device}/{p['compute']})…"))
+        self.backend.load(p["model_name"], self.device_info.device, p["compute"])
+        return self.backend.model
+
+    def _batch_emit(self, kind: str, **data: Any) -> None:
+        self.event_queue.put(("batch_event", (kind, data)))
+
+    def _on_batch_event(self, kind: str, data: Dict[str, Any]) -> None:
+        stats = self.batch_stats
+        if kind == "plan":
+            stats["total"] = data["pending"]
+            note = f" · {data['skipped']} already done" if data.get("skipped") else ""
+            action = "download" if data.get("mode") == "download" else "transcribe"
+            self._set_status(f"{data['pending']} to {action}{note}")
+        elif kind in ("lesson", "transcribe", "download"):
+            total = max(data.get("total", stats["total"]), 1)
+            verb = {"download": "Downloading", "transcribe": "Transcribing"}.get(kind, "")
+            self._set_status(f"{verb + ' ' if verb else ''}[{data['index']}/{total}] "
+                             f"{data['label']}"[:140])
+            if kind != "download":
+                self.task_bar.set(0)
+        elif kind == "progress":
+            self.task_bar.set(max(0.0, min(float(data["fraction"]), 1.0)))
+        elif kind == "ok":
+            stats["done"] += 1
+            self.total_bar.set(min(stats["done"] / max(stats["total"], 1), 1.0))
+            self._set_status(f"✓ {data['label']}"[:140])
+        elif kind == "error":
+            self._set_status(f"✗ {data['label']} — {data['error']}"[:160])
+        elif kind == "protected":
+            self._set_status(f"Skipped (saving restricted): {data['label']}"[:140])
+
+    def _on_batch_summary(self, payload: Tuple[str, Dict[str, Any]]) -> None:
+        mode, summary = payload
+        if mode == "course":
+            self._refresh_course_counts()
+        if summary["cancelled"]:
+            return
+        hours = summary["seconds"] / 3600
+        downloading = summary.get("mode") == "download"
+        lines = [f"{'Downloaded' if downloading else 'Transcribed'}: {summary['ok']}  ·  "
+                 f"already done: {summary['skipped']}  ·  failed: {len(summary['failed'])}"]
+        if summary.get("protected"):
+            lines.append(f"Skipped (saving restricted): {len(summary['protected'])}")
+        lines.append(f"{'Video downloaded' if downloading else 'Audio transcribed'}: {hours:.1f} h")
+        if summary["failed"]:
+            lines.append("\nFailed items (run again to retry only these):")
+            lines += [f"  • {label} — {error}"[:150] for label, error in summary["failed"][:8]]
+            if len(summary["failed"]) > 8:
+                lines.append(f"  … and {len(summary['failed']) - 8} more")
+        text = "\n".join(lines)
+        (show_warning if summary["failed"] else show_success)(self.root, "Batch finished", text)
 
     # -- FFmpeg (optional) ---------------------------------------------------
     #

@@ -3059,6 +3059,12 @@ class LocalScribeApp:
             scan, text="Scan first: it counts the videos, hours and disk space.", anchor="w",
             text_color=color("text_muted"), font=ctk.CTkFont(size=12))
         self.tg_scan_label.pack(side="left", padx=14)
+        # Off at every launch on purpose (not persisted): it must be a conscious choice each time.
+        self.tg_protected_var = tk.BooleanVar(value=False)
+        self.tg_protected_switch = self._switch(
+            scan, "Include saving-restricted content", self.tg_protected_var)
+        self.tg_protected_switch.configure(command=self._on_protected_toggled)
+        self.tg_protected_switch.pack(side="right")
 
         self._build_goal_card(frame, row=2)
         self._build_transcription_card(
@@ -3092,10 +3098,13 @@ class LocalScribeApp:
         self.tg_videos_row.grid(row=1, column=1, sticky="ew", pady=6)
         self.tg_folders_hint = self._hint(inner, "")
         self.tg_folders_hint.grid(row=2, column=1, sticky="w")
+        self.tg_clean_button = self._button(inner, "Clean leftovers", self._telegram_clean)
+        self.tg_clean_button.grid(row=3, column=1, sticky="w", pady=(8, 0))
 
         self.mode_controls += [self.tg_keys_button, self.tg_login_button, self.tg_group_entry,
                                self.tg_browse_button, self.tg_documents_switch,
-                               self.tg_scan_button, out_buttons[0], video_buttons[0]]
+                               self.tg_scan_button, out_buttons[0], video_buttons[0],
+                               self.tg_clean_button]
         self._update_goal_ui()
 
     GOALS = (
@@ -3423,10 +3432,41 @@ class LocalScribeApp:
         self._run_async("Scanning the group…", go, self._on_telegram_scanned,
                         button=self.tg_scan_button)
 
+    def _telegram_clean(self) -> None:
+        """Delete .part files and tg_* temp folders left behind by an interrupted run."""
+        tg = self._import_telegram()
+        if tg is None or self.is_processing:
+            return
+        removed, freed = tg.clean_leftovers(self.tg_videos_var.get().strip() or None)
+        if removed:
+            show_success(self.root, "Cleaned",
+                         f"Removed {removed} leftover item(s) and freed {tg.readable_size(freed)}.")
+        else:
+            show_success(self.root, "Nothing to clean",
+                         "No unfinished downloads or temporary folders were found.")
+
+    def _on_protected_toggled(self) -> None:
+        """Turning it on asks first; turning it off, or declining, just returns to the default."""
+        if self.tg_protected_var.get() and not ask_yes_no(
+                self.root, "Include saving-restricted content",
+                "Some chats and messages have “restrict saving content” turned on by their "
+                "owner. By default LocalScribe skips them.\n\nTurn this on only for content "
+                "that is yours, or that you have the right to keep. Telegram's terms and the "
+                "law that applies to you are your responsibility.\n\nIt downloads with your own "
+                "account, and the setting returns to off the next time the app starts.",
+                yes="Include them", no="Keep skipping"):
+            self.tg_protected_var.set(False)
+        self._refresh_scan_label()
+
+    def _refresh_scan_label(self) -> None:
+        if self.tg_manifest and not self.is_processing:
+            self._on_telegram_scanned(self.tg_manifest)
+
     def _on_telegram_scanned(self, manifest: Dict[str, Any]) -> None:
         tg = self._import_telegram()
         self.tg_manifest = manifest
-        stats = tg.manifest_stats(manifest)
+        include = self.tg_protected_var.get()
+        stats = tg.manifest_stats(manifest, include)
         if not stats["items"]:
             self.tg_scan_label.configure(text="No videos or audios found with these filters.",
                                          text_color=color("warning"))
@@ -3438,7 +3478,10 @@ class LocalScribeApp:
         else:
             text = (f"{stats['videos']} videos · {stats['audios']} audios · "
                     f"~{stats['hours']:.1f} h · ~{stats['gigabytes']:.1f} GB on disk")
-            if stats["protected"]:
+            restricted = sum(i["protected"] for i in manifest["items"])
+            if restricted and include:
+                text += f" · {restricted} with saving restricted (included)"
+            elif stats["protected"]:
                 text += f" · {stats['protected']} with saving restricted (skipped)"
             self.tg_scan_label.configure(text=text, text_color=color("success"))
         self._set_status(f"Scan of '{manifest['group']['title']}' complete.")
@@ -3464,12 +3507,14 @@ class LocalScribeApp:
         except OSError as exc:
             show_error(self.root, "Folders", f"Cannot use the selected folders: {exc}")
             return
-        stats = tg.manifest_stats(manifest)
+        include_protected = self.tg_protected_var.get()
+        stats = tg.manifest_stats(manifest, include_protected)
         if not stats["usable"]:
             show_warning(self.root, "Nothing to download",
                          f"All {stats['items']} items in this scan are in a chat or message with "
-                         "“restrict saving content”. LocalScribe skips those and never bypasses "
-                         "the restriction.\n\nAsk a group admin to lift it, or pick another group.")
+                         "“restrict saving content”, and they are being skipped.\n\nTurn on "
+                         "“Include saving-restricted content” if they are yours to keep, ask a "
+                         "group admin to lift the restriction, or pick another group.")
             return
         if keep:
             free_gb = shutil.disk_usage(videos).free / 1024 ** 3
@@ -3482,7 +3527,8 @@ class LocalScribeApp:
         if transcribe and not self._vram_ok():
             return  # downloading only never touches the model
         params = {**self._transcription_options("telegram"), "manifest": manifest,
-                  "out": out, "videos": videos, "keep": keep, "transcribe": transcribe}
+                  "out": out, "videos": videos, "keep": keep, "transcribe": transcribe,
+                  "include_protected": include_protected}
         self._persist_settings()
         self._begin_batch(lambda: self._telegram_worker(tg, params))
 
@@ -3495,7 +3541,8 @@ class LocalScribeApp:
                     videos_dir=p["videos"], keep_videos=p["keep"], transcribe=p["transcribe"],
                     language=p["language"],
                     prompt=p["prompt"] or None, hotwords=p["hotwords"] or None,
-                    timestamps=p["timestamps"], cancel=self.cancel_event, emit=self._batch_emit)
+                    timestamps=p["timestamps"], include_protected=p["include_protected"],
+                    cancel=self.cancel_event, emit=self._batch_emit)
             finally:
                 await client.disconnect()
 
@@ -3550,6 +3597,17 @@ class LocalScribeApp:
                 self.task_bar.set(0)
         elif kind == "progress":
             self.task_bar.set(max(0.0, min(float(data["fraction"]), 1.0)))
+        elif kind == "download_progress":
+            # Status line only: the task bar belongs to the transcription running in parallel.
+            tg = sys.modules.get("telegram_transcribe")
+            if tg is not None and data["size"]:
+                self._set_status(
+                    f"Downloading [{data['index']}/{max(data['total'], 1)}] {data['label']} — "
+                    f"{100 * data['current'] / data['size']:.0f}% of {tg.readable_size(data['size'])}"
+                    f" · {tg.readable_size(data['speed'])}/s · {tg.readable_time(data['eta'])} left"
+                    [:160])
+        elif kind == "cleaned":
+            self._set_status(f"Removed {data['removed']} leftover item(s) from an earlier run.")
         elif kind == "ok":
             stats["done"] += 1
             self.total_bar.set(min(stats["done"] / max(stats["total"], 1), 1.0))

@@ -23,7 +23,7 @@ Built with [faster-whisper](https://github.com/SYSTRAN/faster-whisper) for real 
 - **Local files and online video.** Drag and drop media onto the window, or paste links from any site [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports. Playlists can be expanded into individual videos.
 - **Multiple export formats.** `.txt`, `.srt`, `.vtt` and `.json` — pick any combination.
 - **Whole courses.** Point it at a course's `manifest.json`, tick the modules you want and get one Markdown file per lesson plus one per module, ready to feed to an AI assistant. Resumable, with a progress count per module.
-- **Telegram groups.** Scan a group to see how many videos, hours and gigabytes it holds, then choose: transcription only, videos only, or both. Topics are supported, and saving-restricted content is skipped, never bypassed.
+- **Telegram groups.** Scan a group to see how many videos, hours and gigabytes it holds, then choose: transcription only, videos only, or both. Topics are supported. Saving-restricted content is skipped by default; an opt-in switch includes it when it is yours to keep.
 - **Built for long unattended runs.** The next video downloads while the GPU transcribes the current one, a failed item never stops the batch, network hiccups are retried, and stopped runs resume where they left off.
 - **Better technical vocabulary.** A prompt and *hotwords* per mode steer Whisper toward the terms of your subject (tool names, acronyms, jargon).
 - **15 languages** with auto-detection, plus optional translation to English.
@@ -219,6 +219,9 @@ python telegram_transcribe.py run telegram_manifest.json --download-only --video
 | `--out` | `transcricoes_telegram` | Where the transcripts go |
 | `--prompt`, `--hotwords` | none | Vocabulary of the subject, to spell technical terms correctly |
 | `--max-items N` | all | Only the first N pending items (for a trial) |
+| `--include-protected` | off | Also download items with *restrict saving content* (see below) |
+
+While a video downloads, the app's status line (and the command line) show the percentage, speed and time left. A run that is killed mid-download leaves `.part` files and `tg_*` temporary folders behind: a run removes the ones idle for over an hour when it starts, and **Clean leftovers** in the app (or `python telegram_transcribe.py clean --videos-dir D:\Videos\telegram`) removes them right away, so use it when nothing is running.
 
 Output, grouped by topic and month:
 
@@ -234,7 +237,7 @@ Each `.md` starts with the group, topic, date, author, a link to the message and
 
 **What it will not do**
 
-- Media in a chat or message with *restrict saving content* (`noforwards`) is **skipped and listed**, never bypassed.
+- Media in a chat or message with *restrict saving content* (`noforwards`) is **skipped and listed** by default. To include it, turn on **Include saving-restricted content** in the app (it asks for confirmation and is off again at every launch) or pass `--include-protected` to `telegram_transcribe.py run`. Use it only for content that is yours, or that you have the right to keep: Telegram's terms and your local law are your responsibility. It downloads with your own account.
 - It only reads chats your account can already see. It never joins, posts or deletes anything.
 - Downloads are sequential with a pause between them, to stay gentle with Telegram's limits; if Telegram asks for a wait (`FloodWait`), it waits.
 - It checks free disk space before each download and stops that item, not the whole run, if the video does not fit.
@@ -280,7 +283,7 @@ You were probably not logged in, or the page you ran the script on was not a les
 Run **Log in…** (or `python telegram_transcribe.py login`) once. If the session was revoked in Telegram's *Devices* list, log in again.
 
 **Telegram: the scan finds fewer videos than the group shows**
-By default only media Telegram classes as video, video note, voice or audio is listed. Videos sent *as files* need **Include media sent as files** (`--include-documents`), which is slower. Media with saving restricted is counted separately and skipped.
+By default only media Telegram classes as video, video note, voice or audio is listed. Videos sent *as files* need **Include media sent as files** (`--include-documents`), which is slower. Media with saving restricted is counted separately and skipped unless you opt in (see above).
 
 **Telegram: items fail with "pouco espaço em disco" (low disk space)**
 The drive chosen for the videos is almost full. Point **Videos** at another drive, or turn off **Keep the downloaded videos** to delete each one after transcribing, then run again: only the failed items are retried.

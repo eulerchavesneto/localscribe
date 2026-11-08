@@ -15,7 +15,9 @@ Passo a passo:
     5. python telegram_transcribe.py run telegram_manifest.json --videos-dir D:\\Videos\\telegram
        (acrescente --no-keep-videos para só transcrever, ou --download-only para só baixar)
 
-Conteúdo com "restringir salvamento" (noforwards) é pulado e listado; não é contornado.
+Conteúdo com "restringir salvamento" (noforwards) é pulado e listado, a menos que você peça
+--include-protected (só para conteúdo seu ou que você tem direito de guardar).
+Restos de execuções interrompidas (.part, pastas temporárias): python telegram_transcribe.py clean
 """
 import argparse
 import asyncio
@@ -25,6 +27,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -353,8 +356,67 @@ def write_period_file(period_dir):
 # --- download ------------------------------------------------------------------
 
 
-async def download_to(client, msg, dest, size):
-    """Baixa para dest de forma atômica (.part -> final). Pula se já estiver completo."""
+def readable_size(num_bytes):
+    """3_355_443 -> '3.2 MB'."""
+    value = float(num_bytes or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+
+
+def readable_time(seconds):
+    """80 -> '1m20s'; 3720 -> '1h02m'; None -> '--'."""
+    if seconds is None:
+        return "--"
+    s = int(seconds)
+    if s >= 3600:
+        return f"{s // 3600}h{s % 3600 // 60:02d}m"
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+# pastas criadas por tempfile.mkdtemp(prefix="tg_"): "tg_" + 8 caracteres
+_TEMP_DIR = re.compile(r"tg_[a-z0-9_]{8}$")
+
+
+def clean_leftovers(videos_dir=None, min_age=0):
+    """Apaga restos de execuções interrompidas: arquivos .part na pasta de vídeos e as pastas
+    temporárias tg_* do sistema. Só mexe no que não foi tocado há `min_age` segundos, para não
+    atingir um download em andamento. Devolve (quantos itens, bytes liberados)."""
+    now, count, freed = time.time(), 0, 0
+
+    def newest(path):
+        stamps = [path.stat().st_mtime]
+        if path.is_dir():
+            stamps += [p.stat().st_mtime for p in path.rglob("*")]
+        return max(stamps)
+
+    def size_of(path):
+        files = path.rglob("*") if path.is_dir() else [path]
+        return sum(p.stat().st_size for p in files if p.is_file())
+
+    targets = []
+    if videos_dir and Path(videos_dir).is_dir():
+        targets += [p for p in Path(videos_dir).rglob("*.part") if p.is_file()]
+    temp = Path(tempfile.gettempdir())
+    targets += [p for p in temp.iterdir() if p.is_dir() and _TEMP_DIR.fullmatch(p.name)]
+    for path in targets:
+        try:
+            if now - newest(path) < min_age:
+                continue
+            freed_here = size_of(path)
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        except OSError:  # em uso ou sem permissão: fica para a próxima
+            continue
+        count += 1
+        freed += freed_here
+    return count, freed
+
+
+async def download_to(client, msg, dest, size, progress=None):
+    """Baixa para dest de forma atômica (.part -> final). Pula se já estiver completo.
+
+    `progress(atual, total, bytes_por_segundo, segundos_restantes)` é chamada ~2x por segundo."""
     if dest.exists() and size and dest.stat().st_size == size:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -363,9 +425,22 @@ async def download_to(client, msg, dest, size):
         raise RuntimeError(f"pouco espaço em disco em {dest.parent} ({free / 1024**3:.1f} GB livres)")
     part = dest.with_name(dest.name + ".part")
     part.unlink(missing_ok=True)
+
+    def callback(current, total):
+        now = time.monotonic()
+        total = total or size
+        if now - clock["last"] < 0.5 and current < total:
+            return
+        clock["last"] = now
+        speed = current / max(now - clock["start"], 1e-6)
+        progress(current, total, speed, (total - current) / speed if speed and total else None)
+
+    clock = {"start": 0.0, "last": 0.0}
     for attempt in range(3):
+        clock["start"], clock["last"] = time.monotonic(), 0.0  # cada tentativa recomeça a medir
         try:
-            await client.download_media(msg, file=str(part))
+            await client.download_media(msg, file=str(part),
+                                        progress_callback=callback if progress else None)
             break
         except errors.FloodWaitError as exc:  # além do limite automático do Telethon
             print(f"  Telegram pediu espera de {exc.seconds}s", file=sys.stderr, flush=True)
@@ -413,10 +488,12 @@ async def count_media(client, group_ids, emit=None, cancel=None, pause=0.4):
     return counts
 
 
-def manifest_stats(manifest):
-    """Contagens do manifest: itens, baixáveis, protegidos, horas e GB dos baixáveis."""
+def manifest_stats(manifest, include_protected=False):
+    """Contagens do manifest: itens, baixáveis, protegidos, horas e GB dos baixáveis.
+
+    Com include_protected, os itens de salvamento restrito contam como baixáveis."""
     items = manifest["items"]
-    usable = [i for i in items if not i["protected"]]
+    usable = [i for i in items if include_protected or not i["protected"]]
     return {"items": len(items), "usable": len(usable), "protected": len(items) - len(usable),
             "videos": sum(i["kind"] == "video" for i in items),
             "audios": sum(i["kind"] == "audio" for i in items),
@@ -491,8 +568,11 @@ async def _cancellable(coro, cancel):
 async def run_manifest(client, manifest, model, *, out="transcricoes_telegram",
                        videos_dir="videos_telegram", keep_videos=True, transcribe=True,
                        kinds=None, max_items=None, language="pt", prompt=None, hotwords=None,
-                       timestamps=False, cancel=None, emit=None):
+                       timestamps=False, include_protected=False, cancel=None, emit=None):
     """Baixa o que falta no manifest e, conforme o objetivo, guarda os vídeos e/ou transcreve.
+
+    include_protected: também baixa itens de chats/mensagens com "restringir salvamento".
+    Desligado por padrão; só use para conteúdo seu ou que você tem direito de guardar.
 
     Objetivos: transcribe=True, keep_videos=False  -> só a transcrição (o vídeo é apagado);
                transcribe=True, keep_videos=True   -> vídeos guardados + transcrição;
@@ -524,7 +604,7 @@ async def run_manifest(client, manifest, model, *, out="transcricoes_telegram",
         md, video = item_paths(group["slug"], item, text_root, video_root)
         if finished(md, video, item):
             summary["skipped"] += 1
-        elif item["protected"]:
+        elif item["protected"] and not include_protected:
             summary["protected"].append(item["id"])
         else:
             pending.append((item, md, video))
@@ -534,6 +614,10 @@ async def run_manifest(client, manifest, model, *, out="transcricoes_telegram",
          protected=len(summary["protected"]), mode=mode)
     if not pending:
         return summary
+    # Restos de uma execução que caiu no meio (só o que está parado há mais de 1 h).
+    removed, freed = clean_leftovers(video_root if keep_videos else None, min_age=3600)
+    if removed:
+        emit("cleaned", removed=removed, freed=freed)
     if transcribe and callable(model):
         model = model()
 
@@ -577,7 +661,7 @@ async def run_manifest(client, manifest, model, *, out="transcricoes_telegram",
                 try:
                     if msg is None or not msg.file:
                         raise RuntimeError("mensagem apagada ou sem arquivo")
-                    if is_protected(entity, msg):
+                    if is_protected(entity, msg) and not include_protected:
                         summary["protected"].append(item["id"])
                         emit("protected", label=label)
                         continue
@@ -585,7 +669,12 @@ async def run_manifest(client, manifest, model, *, out="transcricoes_telegram",
                         video = Path(tempfile.mkdtemp(prefix="tg_")) / video.name
                         temporary = True
                     emit("download", label=label, index=index, total=total)
-                    await _cancellable(download_to(client, msg, video, item["size"]), cancel)
+                    def on_download(current, size, speed, eta, label=label, index=index):
+                        emit("download_progress", label=label, index=index, total=total,
+                             current=current, size=size, speed=speed, eta=eta)
+
+                    await _cancellable(download_to(client, msg, video, item["size"], on_download),
+                                       cancel)
                     if not transcribe:  # só baixar: o vídeo guardado é o resultado
                         summary["ok"] += 1
                         summary["seconds"] += item["duration"] or 0
@@ -670,7 +759,21 @@ async def cmd_run(args):
             print(f"> {data['label']}\n  ERRO: {data['error']}", file=sys.stderr, flush=True)
         elif kind == "protected":
             print(f"> {data['label']}\n  PULADO (salvamento restrito)", flush=True)
+        elif kind == "cleaned":
+            print(f"Restos de execução anterior apagados: {data['removed']} "
+                  f"({readable_size(data['freed'])})", flush=True)
+        elif kind == "download_progress":
+            pct = int(100 * data["current"] / data["size"]) if data["size"] else 0
+            line = (f"  baixando {pct}% de {readable_size(data['size'])} · "
+                    f"{readable_size(data['speed'])}/s · faltam {readable_time(data['eta'])}")
+            if sys.stdout.isatty():  # uma linha que se atualiza
+                print("\r" + line.ljust(78), end="\n" if data["current"] >= data["size"] else "",
+                      flush=True)
+            elif pct // 25 > quarters.get(data["label"], -1):  # sem terminal: a cada 25%
+                quarters[data["label"]] = pct // 25
+                print(line, flush=True)
 
+    quarters = {}
     if args.download_only and args.no_keep_videos:
         raise TelegramError("--download-only guarda os vídeos; não combina com --no-keep-videos.")
     client = await connect(args.session)
@@ -679,11 +782,16 @@ async def cmd_run(args):
         keep_videos=not args.no_keep_videos, transcribe=not args.download_only,
         kinds=args.kinds, max_items=args.max_items,
         language=args.language, prompt=args.prompt, hotwords=args.hotwords,
-        timestamps=args.timestamps, emit=show)
+        timestamps=args.timestamps, include_protected=args.include_protected, emit=show)
     await client.disconnect()
     if summary["protected"]:
         print(f"{len(summary['protected'])} itens pulados por salvamento restrito: "
               + ", ".join(str(i) for i in summary["protected"][:20]))
+
+
+async def cmd_clean(args):
+    removed, freed = clean_leftovers(args.videos_dir, min_age=args.min_age)
+    print(f"Apagados: {removed} (liberou {readable_size(freed)}).")
 
 
 def build_parser():
@@ -692,6 +800,11 @@ def build_parser():
     sub = ap.add_subparsers(dest="command", required=True)
 
     sub.add_parser("login", help="entra na sua conta (interativo, uma vez)")
+
+    p = sub.add_parser("clean", help="apaga restos de execuções interrompidas (.part e pastas tg_*)")
+    p.add_argument("--videos-dir", default="videos_telegram", help="pasta de vídeos onde procurar .part")
+    p.add_argument("--min-age", type=int, default=0,
+                   help="só o que está parado há pelo menos N segundos (padrão 0; use com nada rodando)")
 
     p = sub.add_parser("dialogs", help="lista seus grupos e canais")
     p.add_argument("--filter", help="só os que contêm este texto")
@@ -716,6 +829,9 @@ def build_parser():
                    help="só a transcrição: apaga cada vídeo depois de transcrever")
     p.add_argument("--download-only", action="store_true",
                    help="só baixar e guardar os vídeos, sem transcrever (não carrega o modelo)")
+    p.add_argument("--include-protected", action="store_true",
+                   help="também baixa itens com 'restringir salvamento' (só conteúdo seu ou que "
+                        "você tem direito de guardar; use por sua conta e risco)")
     p.add_argument("--kinds", nargs="*", choices=KINDS)
     p.add_argument("--max-items", type=int, help="só os N primeiros pendentes (para testar)")
     p.add_argument("--model", default="large-v3-turbo")
@@ -729,7 +845,8 @@ def build_parser():
 
 def main():
     args = build_parser().parse_args()
-    commands = {"login": cmd_login, "dialogs": cmd_dialogs, "scan": cmd_scan, "run": cmd_run}
+    commands = {"login": cmd_login, "dialogs": cmd_dialogs, "scan": cmd_scan, "run": cmd_run,
+                "clean": cmd_clean}
     try:
         asyncio.run(commands[args.command](args))
     except TelegramError as exc:

@@ -760,9 +760,14 @@ def base_ydl_opts() -> Dict[str, Any]:
 # yt-dlp walks the list until a client yields a usable stream.
 #
 # The alternative is a PO token provider plugin (bgutil-ytdlp-pot-provider),
-# which is heavier: an extra dependency plus a helper service. Client selection
-# needs neither, so it stays the default here.
-YOUTUBE_PLAYER_CLIENTS = ["web_embedded", "mweb", "tv", "web_safari"]
+# which is heavier: an extra dependency plus a helper service.
+#
+# December 2026: the forced list above started failing on every video with
+# "Sign in to confirm you're not a bot" / "The page needs to be reloaded",
+# while yt-dlp's own default clients extracted and downloaded the same videos
+# without a 403. So the list is now empty, which leaves the choice to yt-dlp.
+# If 403s come back, put the forced list back here as a fallback to try.
+YOUTUBE_PLAYER_CLIENTS: List[str] = []
 
 
 def build_ydl_opts(temp_dir: Path, hook: Optional[Callable] = None) -> Dict[str, Any]:
@@ -782,9 +787,10 @@ def build_ydl_opts(temp_dir: Path, hook: Optional[Callable] = None) -> Dict[str,
         "fragment_retries": 5,
         "socket_timeout": 30,
         "nocheckcertificate": False,
-        # Scoped to the youtube extractor; other sites are unaffected.
-        "extractor_args": {"youtube": {"player_client": YOUTUBE_PLAYER_CLIENTS}},
     }
+    if YOUTUBE_PLAYER_CLIENTS:
+        # Scoped to the youtube extractor; other sites are unaffected.
+        opts["extractor_args"] = {"youtube": {"player_client": YOUTUBE_PLAYER_CLIENTS}}
     if hook is not None:
         opts["progress_hooks"] = [hook]
     return opts

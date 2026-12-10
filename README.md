@@ -255,7 +255,7 @@ Almost always a missing or outdated JavaScript runtime — check the badge in th
 **"unable to download video data: HTTP Error 403: Forbidden"**
 This one is *not* a network problem, and retrying doesn't help. Extraction succeeds — yt-dlp obtains the format URLs — but YouTube then refuses to serve the media, because it now demands a [Proof-of-Origin (PO) token](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide) on Google Video Server requests for its default player clients.
 
-LocalScribe works around this by requesting clients that are exempt from the GVS token requirement, in order: `web_embedded`, `mweb`, `tv`, `web_safari` (see `YOUTUBE_PLAYER_CLIENTS`). If 403s come back, YouTube has probably widened enforcement — try reordering that list, or install a PO token provider such as [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider).
+LocalScribe used to work around this by forcing clients exempt from the GVS token requirement (`web_embedded`, `mweb`, `tv`, `web_safari`). Since December 2026 that forced list triggers *"Sign in to confirm you're not a bot"* instead, so `YOUTUBE_PLAYER_CLIENTS` is now empty and yt-dlp picks its own clients. If 403s come back, try putting that list back in `YOUTUBE_PLAYER_CLIENTS`, update yt-dlp, or install a PO token provider such as [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider).
 
 **"Sign in to confirm you're not a bot"**
 Bot detection, usually triggered by many downloads in quick succession. It clears on its own; retrying immediately won't help.

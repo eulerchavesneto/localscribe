@@ -3733,6 +3733,10 @@ class LocalScribeApp:
                     f"{100 * data['current'] / data['size']:.0f}% of {tg.readable_size(data['size'])}"
                     f" · {tg.readable_size(data['speed'])}/s · {tg.readable_time(data['eta'])} left"
                     [:160])
+        elif kind == "memory_wait":
+            self._set_status(f"Low RAM ({data['available_mb']:.0f} MB free, need "
+                             f"{data['needed_mb']} MB) — waiting {data['waited']}s. "
+                             "Close other apps (Docker/WSL, browsers) to resume.")
         elif kind == "cleaned":
             self._set_status(f"Removed {data['removed']} leftover item(s) from an earlier run.")
         elif kind == "ok":

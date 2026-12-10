@@ -21,6 +21,8 @@ Restos de execuções interrompidas (.part, pastas temporárias): python telegra
 """
 import argparse
 import asyncio
+import ctypes
+import gc
 import json
 import os
 import re
@@ -42,6 +44,12 @@ KINDS = ("video", "audio")
 PAUSE_BETWEEN_DOWNLOADS = 3  # segundos
 CHUNK = 50  # mensagens buscadas de uma vez (as referências de arquivo expiram)
 MIN_FREE_GB = 2  # folga além do tamanho do arquivo
+# O Telegram limita a velocidade por conexão/requisição: baixar o mesmo arquivo em N faixas
+# em paralelo soma as velocidades. 1 desliga (volta ao download simples do Telethon).
+DOWNLOAD_STREAMS = max(1, int(os.environ.get("LOCALSCRIBE_STREAMS", "4")))
+PART_REQUEST = 512 * 1024  # bytes por requisição (múltiplo de 4096; 1 MB é divisível por ele)
+MIN_FREE_RAM_MB = 1500  # abaixo disso, o lote pausa antes de baixar/transcrever o próximo
+MAX_MEMORY_WAIT = 600  # segundos de pausa por item; passado isso, segue mesmo assim
 SCAN_FILTERS = (
     types.InputMessagesFilterVideo,
     types.InputMessagesFilterRoundVideo,
@@ -379,6 +387,56 @@ def readable_time(seconds):
 _TEMP_DIR = re.compile(r"tg_[a-z0-9_]{8}$")
 
 
+def memory_available_mb():
+    """RAM disponível (MB) para novos processos, ou None se não der para medir.
+
+    No Windows usa GlobalMemoryStatusEx (sem dependências); no Linux lê /proc/meminfo."""
+    try:
+        if sys.platform == "win32":
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                            ("total_phys", ctypes.c_ulonglong), ("avail_phys", ctypes.c_ulonglong),
+                            ("total_page", ctypes.c_ulonglong), ("avail_page", ctypes.c_ulonglong),
+                            ("total_virtual", ctypes.c_ulonglong),
+                            ("avail_virtual", ctypes.c_ulonglong),
+                            ("avail_extended", ctypes.c_ulonglong)]
+
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(MemoryStatus)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            return status.avail_phys / 1024**2
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+async def wait_for_memory(emit, cancel=None):
+    """Pausa o lote enquanto houver pouca RAM livre (outros programas abertos, WSL, navegador...).
+
+    Libera o que o próprio Python já soltou (gc) e testa de 5 em 5 s, no máximo MAX_MEMORY_WAIT.
+    Com a memória cheia o Windows passa a paginar em disco, o notebook esquenta e o processo
+    acaba morto; esperar costuma ser melhor do que travar o lote."""
+    available = memory_available_mb()
+    if available is None or available >= MIN_FREE_RAM_MB:
+        return
+    gc.collect()
+    waited = 0
+    while waited < MAX_MEMORY_WAIT:
+        available = memory_available_mb()
+        if available is None or available >= MIN_FREE_RAM_MB:
+            return
+        if cancel is not None and cancel.is_set():
+            raise ct.Cancelled()
+        emit("memory_wait", available_mb=available, needed_mb=MIN_FREE_RAM_MB, waited=waited)
+        await asyncio.sleep(5)
+        waited += 5
+
+
 def clean_leftovers(videos_dir=None, min_age=0):
     """Apaga restos de execuções interrompidas: arquivos .part na pasta de vídeos e as pastas
     temporárias tg_* do sistema. Só mexe no que não foi tocado há `min_age` segundos, para não
@@ -413,6 +471,41 @@ def clean_leftovers(videos_dir=None, min_age=0):
     return count, freed
 
 
+async def _parallel_download(client, msg, part, size, streams, callback):
+    """Baixa `msg` para `part` em `streams` faixas contíguas simultâneas e confere o tamanho."""
+    chunks = -(-size // PART_REQUEST)
+    per = -(-chunks // streams)
+    done = [0]
+    with open(part, "wb") as handle:
+        handle.truncate(size)
+
+    async def worker(handle, index):
+        first = index * per
+        count = min(per, chunks - first)
+        if count <= 0:
+            return
+        pos = first * PART_REQUEST
+        async for data in client.iter_download(msg.media, offset=pos, limit=count,
+                                               request_size=PART_REQUEST, file_size=size):
+            handle.seek(pos)
+            handle.write(data)
+            pos += len(data)
+            done[0] += len(data)
+            if callback:
+                callback(done[0], size)
+
+    with open(part, "r+b") as handle:
+        tasks = [asyncio.ensure_future(worker(handle, i)) for i in range(streams)]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    if done[0] != size:
+        raise RuntimeError(f"download incompleto ({done[0]} de {size} bytes)")
+
+
 async def download_to(client, msg, dest, size, progress=None):
     """Baixa para dest de forma atômica (.part -> final). Pula se já estiver completo.
 
@@ -439,8 +532,12 @@ async def download_to(client, msg, dest, size, progress=None):
     for attempt in range(3):
         clock["start"], clock["last"] = time.monotonic(), 0.0  # cada tentativa recomeça a medir
         try:
-            await client.download_media(msg, file=str(part),
-                                        progress_callback=callback if progress else None)
+            if DOWNLOAD_STREAMS > 1 and size and size > 8 * PART_REQUEST:
+                await _parallel_download(client, msg, part, size, DOWNLOAD_STREAMS,
+                                         callback if progress else None)
+            else:
+                await client.download_media(msg, file=str(part),
+                                            progress_callback=callback if progress else None)
             break
         except errors.FloodWaitError as exc:  # além do limite automático do Telethon
             print(f"  Telegram pediu espera de {exc.seconds}s", file=sys.stderr, flush=True)
@@ -645,6 +742,7 @@ async def run_manifest(client, manifest, model, *, out="transcricoes_telegram",
         finally:
             if temporary:
                 shutil.rmtree(Path(media).parent, ignore_errors=True)
+            gc.collect()  # solta o áudio decodificado e os segmentos antes do próximo item
 
     # Baixa o próximo enquanto a GPU transcreve o atual; um download por vez, com pausa.
     job, index = None, 0
@@ -668,6 +766,7 @@ async def run_manifest(client, manifest, model, *, out="transcricoes_telegram",
                     if not keep_videos:
                         video = Path(tempfile.mkdtemp(prefix="tg_")) / video.name
                         temporary = True
+                    await wait_for_memory(emit, cancel)
                     emit("download", label=label, index=index, total=total)
                     def on_download(current, size, speed, eta, label=label, index=index):
                         emit("download_progress", label=label, index=index, total=total,
@@ -759,6 +858,9 @@ async def cmd_run(args):
             print(f"> {data['label']}\n  ERRO: {data['error']}", file=sys.stderr, flush=True)
         elif kind == "protected":
             print(f"> {data['label']}\n  PULADO (salvamento restrito)", flush=True)
+        elif kind == "memory_wait":
+            print(f"  RAM baixa ({data['available_mb']:.0f} MB livres, mínimo "
+                  f"{data['needed_mb']} MB): aguardando há {data['waited']}s", flush=True)
         elif kind == "cleaned":
             print(f"Restos de execução anterior apagados: {data['removed']} "
                   f"({readable_size(data['freed'])})", flush=True)
@@ -781,7 +883,8 @@ async def cmd_run(args):
         client, manifest, load_model, out=args.out, videos_dir=args.videos_dir,
         keep_videos=not args.no_keep_videos, transcribe=not args.download_only,
         kinds=args.kinds, max_items=args.max_items,
-        language=args.language, prompt=args.prompt, hotwords=args.hotwords,
+        language=None if str(args.language).lower() in ("auto", "") else args.language,
+        prompt=args.prompt, hotwords=args.hotwords,
         timestamps=args.timestamps, include_protected=args.include_protected, emit=show)
     await client.disconnect()
     if summary["protected"]:

@@ -29,12 +29,15 @@ Three modes share the same model, precision and GPU handling:
 """
 
 import asyncio
+import atexit
 import ctypes
 import datetime
+import faulthandler
 import gc
 import importlib.util
 import json
 import os
+import platform
 import queue
 import re
 import shutil
@@ -49,6 +52,124 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+# --- Error log ----------------------------------------------------------------
+#
+# Started with pythonw.exe (no console), Python has nowhere to print: a traceback
+# vanishes and a native crash in CUDA/CTranslate2 just closes the window. So
+# everything printed on stdout/stderr also goes to a log file, uncaught errors
+# are written there with the time, faulthandler dumps the stack on a native
+# crash, and a marker file tells the next start that the last one never reached
+# a normal exit (crash, or killed from outside, e.g. Windows out of memory).
+
+LOG_DIR = Path.home() / ".localscribe_logs"
+LOG_FILE = LOG_DIR / "localscribe.log"
+LOG_MAX_BYTES = 5 * 1024 * 1024  # past this, the log is moved to localscribe.old.log
+RUNNING_FLAG = LOG_DIR / "running.flag"
+_log_handle = None
+
+
+class _Tee:
+    """A stdout/stderr stand-in that writes to the log and, if there is one, to the console."""
+
+    def __init__(self, log, console) -> None:
+        self._log, self._console = log, console
+        self.encoding = "utf-8"
+
+    def write(self, text: str) -> int:
+        for stream in (self._log, self._console):
+            if stream is not None:
+                try:
+                    stream.write(text)
+                except Exception:
+                    pass
+        return len(text)
+
+    def flush(self) -> None:
+        for stream in (self._log, self._console):
+            if stream is not None:
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
+
+    def isatty(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        return (self._console or self._log).fileno()
+
+
+def log_line(text: str) -> None:
+    """Writes one timestamped line to the log (no-op if the log could not be opened)."""
+    if _log_handle is None:
+        return
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        _log_handle.write(f"[{stamp}] {text}\n")
+        _log_handle.flush()
+    except Exception:
+        pass
+
+
+def log_exception(where: str, exc_type, exc_value, exc_tb) -> None:
+    log_line(f"UNCAUGHT ERROR in {where}:\n"
+             + "".join(traceback.format_exception(exc_type, exc_value, exc_tb)).rstrip())
+
+
+def setup_error_log() -> bool:
+    """Opens the log and installs the hooks. Returns True if the previous run ended abnormally."""
+    global _log_handle
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.is_file() and LOG_FILE.stat().st_size > LOG_MAX_BYTES:
+            LOG_FILE.replace(LOG_DIR / "localscribe.old.log")
+        _log_handle = open(LOG_FILE, "a", encoding="utf-8", errors="replace", buffering=1)
+    except OSError:
+        return False
+    sys.stdout = _Tee(_log_handle, sys.stdout)
+    sys.stderr = _Tee(_log_handle, sys.stderr)
+    # On Windows faulthandler also reports some exceptions that the C++ code catches
+    # itself (e.g. "code 0xe06d7363") and the program goes on; only a dump with no
+    # "exited normally" line after it is a real crash.
+    faulthandler.enable(file=_log_handle, all_threads=True)
+
+    previous_crashed = RUNNING_FLAG.is_file()
+    log_line("=" * 70)
+    log_line(f"LocalScribe started (pid {os.getpid()}, Python {platform.python_version()}, "
+             f"{sys.executable})")
+    if previous_crashed:
+        log_line("The previous run did not exit normally (crash, or the process was killed).")
+    try:
+        RUNNING_FLAG.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+    sys.excepthook = _uncaught_in_main_thread
+    threading.excepthook = lambda a: log_exception(
+        f"thread {a.thread.name if a.thread else '?'}", a.exc_type, a.exc_value, a.exc_traceback)
+    atexit.register(_log_normal_exit)
+    return previous_crashed
+
+
+_exit_reason = "exited normally"
+
+
+def _uncaught_in_main_thread(exc_type, exc_value, exc_tb) -> None:
+    global _exit_reason
+    _exit_reason = "closed by the error above"
+    log_exception("main thread", exc_type, exc_value, exc_tb)
+
+
+def _log_normal_exit() -> None:
+    log_line(f"LocalScribe {_exit_reason}.")
+    try:
+        RUNNING_FLAG.unlink()
+    except OSError:
+        pass
+
+
+_previous_run_crashed = setup_error_log() if __name__ == "__main__" else False
 
 # --- CUDA DLL bootstrap (must run BEFORE ctranslate2 is imported) ------------
 #
@@ -3663,10 +3784,49 @@ class LocalScribeApp:
             os.environ["PATH"] = ffmpeg_dir + os.pathsep + current
 
 
+def _report_ui_error(root, exc_type, exc_value, exc_tb) -> None:
+    """An error inside a Tk callback: Tk keeps running, so log it and say so, once."""
+    log_exception("the interface", exc_type, exc_value, exc_tb)
+    if getattr(root, "_ui_error_shown", False):
+        return
+    root._ui_error_shown = True
+    root.after(0, lambda: show_error(
+        root, "Unexpected error",
+        f"{exc_type.__name__}: {exc_value}\n\nLocalScribe may not work properly until it is "
+        f"restarted. Details were saved to:\n{LOG_FILE}"))
+
+
+def _show_fatal_error(exc_value: BaseException) -> None:
+    """Last words before closing: a plain Tk box, since the main window may be gone."""
+    try:
+        from tkinter import messagebox
+        box = tk.Tk()
+        box.withdraw()
+        messagebox.showerror(
+            "LocalScribe has to close",
+            f"{exc_value.__class__.__name__}: {exc_value}\n\nDetails were saved to:\n{LOG_FILE}")
+        box.destroy()
+    except Exception:
+        pass
+
+
 def main() -> None:
-    root = DnDCTk()
-    LocalScribeApp(root)
-    root.mainloop()
+    try:
+        root = DnDCTk()
+        root.report_callback_exception = (
+            lambda exc_type, exc_value, exc_tb: _report_ui_error(root, exc_type, exc_value, exc_tb))
+        LocalScribeApp(root)
+        if _previous_run_crashed:
+            root.after(800, lambda: show_warning(
+                root, "LocalScribe closed unexpectedly",
+                "The last time, LocalScribe closed without warning: it crashed, or Windows "
+                "ended it (often for lack of memory).\n\nWhatever Python managed to record "
+                f"is at the end of the previous session in:\n{LOG_FILE}"))
+        root.mainloop()
+    except Exception as exc:
+        _uncaught_in_main_thread(type(exc), exc, exc.__traceback__)
+        _show_fatal_error(exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

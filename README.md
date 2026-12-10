@@ -246,6 +246,9 @@ Each `.md` starts with the group, topic, date, author, a link to the message and
 
 ## Troubleshooting
 
+**The app closed by itself, or something went wrong with no message**
+Everything the app would print, plus every unexpected error with its time and traceback, goes to `~/.localscribe_logs/localscribe.log` (`C:\Users\<you>\.localscribe_logs\` on Windows). This works even when it runs with `pythonw.exe`, which has no console. An error inside the interface also shows a dialog with the log's path. A native crash (CUDA, CTranslate2) leaves a `Fatal Python error` stack dump in the log. If the app was killed from outside, for example by Windows running out of memory, there is no dump, but the next start warns that the last run did not exit normally. Each run starts with a `LocalScribe started` line and ends with `exited normally`. A run that is missing that last line is the one that crashed. Lines such as `Windows fatal exception: code 0xe06d7363` followed by a normal exit are C++ exceptions the libraries handled themselves, and can be ignored.
+
 **"Requested format is not available"**
 Almost always a missing or outdated JavaScript runtime — check the badge in the header and see [above](#javascript-runtime).
 
